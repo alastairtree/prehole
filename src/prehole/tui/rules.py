@@ -17,6 +17,7 @@ from textual.widgets import Input, Static, TextArea
 from prehole import style
 from prehole.engine.policy import METHODS, BadPath, PolicyEngine, Rule
 from prehole.profile import Policy, Profile
+from prehole.recipes import RECIPES, missing_reads
 from prehole.store import StoreError
 from prehole.tui.toggle import Toggle
 from prehole.tui.traffic import clean
@@ -106,10 +107,12 @@ class RulesTab(Vertical):
     }}
     RulesTab #try:focus {{ border: round {style.AMBER}; }}
     RulesTab #verdict {{ height: 1; padding: 0 1; margin-bottom: 1; }}
+    RulesTab #missing {{ height: auto; padding: 0 1; margin-bottom: 1; }}
     """
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+s", "save", "save the rules"),
         Binding("t", "try_it", "try a request"),
+        Binding("plus", "add_missing", "add what the recipe lets by"),
     ]
     KEYS: ClassVar[Keys] = [
         ("space", "read-only"),
@@ -154,6 +157,7 @@ class RulesTab(Vertical):
         line.__dict__["KEYS"] = self.TRY_KEYS
         yield line
         yield Static(id="verdict")
+        yield Static(id="missing")
 
     def on_mount(self) -> None:
         self.refresh_view()
@@ -177,7 +181,44 @@ class RulesTab(Vertical):
             self._saved[name] = saved
             self._mark(name)
         self._describe(policy.read_only)
+        self._offer(proxy.profile)
         self._try()
+
+    def _offer(self, profile: Profile) -> None:
+        """Rules are never loosened by an upgrade, so say what a new version of the recipe has."""
+        line, missing = self.query_one("#missing", Static), missing_reads(profile)
+        line.display = profile.policy.read_only and bool(missing)
+        if line.display:
+            title, rules = RECIPES[profile.recipe].title, ", ".join(missing)
+            line.update(
+                Text.assemble(
+                    ("+", f"bold {style.AMBER}"),
+                    (f" also lets by what the {title} recipe does now: ", style.MUTED),
+                    (rules, style.TEXT),
+                )
+            )
+
+    async def action_add_missing(self) -> None:
+        proxy = self.prehole.supervisor.proxies.get(self.slug)
+        if proxy is None or not self.query_one("#missing").display:
+            return
+
+        def change(profile: Profile) -> Profile | None:
+            if not (missing := missing_reads(profile)):
+                return None
+            policy = profile.policy
+            policy.read_only_allow = [*policy.read_only_allow, *missing]
+            return profile
+
+        await self.save()
+        try:
+            self.prehole.store.update(self.slug, change)
+        except (StoreError, ValidationError, OSError) as error:
+            self.notify(clean(str(error)), markup=False, severity="error")
+            return
+        await self.prehole.supervisor.refresh()
+        self.refresh_view()
+        self.notify("rules saved", timeout=2)
 
     def _dirty(self, name: str) -> bool:
         return rules_in(self.query_one(f"#{name}", TextArea).text) != self._loaded.get(name)

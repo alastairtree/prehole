@@ -251,3 +251,20 @@ async def test_adding_to_a_filtered_full_table_matches_building_it_anew(store):
         table.add([late])
         assert table.items == items[-CAP:]
         assert table.shown == [i for i in items[-CAP:] if i.status and i.status >= 500]
+
+
+async def test_an_older_profile_is_offered_what_its_recipe_lets_by_now(store):
+    from prehole.recipes import RECIPES
+
+    profile = RECIPES["github"].build(NOWHERE)
+    profile.name, profile.policy.read_only, profile.policy.read_only_allow = "Hub", True, []
+    slug = store.create(profile)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await dug(app, pilot, slug, "rules")
+        await until(pilot, lambda: app.screen.query_one("#missing").display)
+        assert store.load(slug).policy.read_only_allow == []  # never by itself
+        await pilot.press("plus")
+        await until(pilot, lambda: store.load(slug).policy.read_only_allow == ["GRAPHQL /graphql"])
+        await until(pilot, lambda: not app.screen.query_one("#missing").display)
+        assert app.screen.query_one("#read_only_allow", TextArea).text == "GRAPHQL /graphql"

@@ -15,7 +15,7 @@ from textual.widget import Widget
 from textual.widgets import Static
 
 from prehole import shell, style
-from prehole.recipes import RECIPES, Recipe
+from prehole.recipes import RECIPES, Recipe, missing_reads
 from prehole.secrets import Secrets
 from prehole.shell import Shell
 from prehole.store import StoreError
@@ -269,6 +269,11 @@ class ConnectTab(VerticalScroll, can_focus=True):
             )
         if proxy.profile.listen.external:
             who.append("\nOther machines can reach this proxy.", style.GOLD)
+        if proxy.profile.policy.read_only and missing_reads(proxy.profile):
+            who.append(
+                "\nRead-only refuses some reads this tool makes. Press 4 to let them by.",
+                style.GOLD,
+            )
         self.query_one("#who", Static).update(who)
 
     def _copy(self, what: str) -> None:

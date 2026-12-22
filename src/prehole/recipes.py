@@ -270,3 +270,12 @@ def suggest(url: str) -> str:
     if host in known:
         return known[host]
     return "prefect" if "prefect" in host else "custom"
+
+
+def missing_reads(profile: Profile) -> list[str]:
+    """Reads the recipe lets by in read-only mode, and this perhaps older profile does not."""
+    recipe = RECIPES.get(profile.recipe)
+    if recipe is None or recipe.make is None:
+        return []
+    policy = recipe.make(profile.url, "X-API-Key").get("policy", Policy())
+    return [rule for rule in policy.read_only_allow if rule not in profile.policy.read_only_allow]

@@ -48,12 +48,7 @@ Most `gh` commands read with GraphQL, which is a `POST`. The recipe's rules let 
 mode when it holds nothing but queries. A mutation is refused, and so is anything prehole cannot
 be certain about. [How that works](../reference/rules.md).
 
-A GitHub proxy made before prehole 0.3 does not have that rule. Prehole does not loosen rules by itself; add it in the *rules* tab, under
-*read-only lets by*:
-
-```text
-GRAPHQL /graphql
-```
+A GitHub proxy made before prehole 0.3 does not have that rule. Prehole does not loosen rules by itself; the *rules* tab offers it, and ++plus++ adds it.
 
 ## Your own variables
 
