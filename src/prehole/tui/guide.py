@@ -21,6 +21,7 @@ _NAMES = {
     "escape": "esc",
     "slash": "/",
     "delete": "del",
+    "backspace": "⌫",
     "up": "↑",
     "down": "↓",
     "left": "←",

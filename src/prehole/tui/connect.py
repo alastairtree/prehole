@@ -12,6 +12,7 @@ from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, VerticalScroll
+from textual.geometry import Size
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Static
@@ -25,12 +26,14 @@ from prehole.tls import AUTO_NAME, list_certs
 from prehole.tui import prefs
 from prehole.tui.dialogs import Confirm
 from prehole.tui.settings import DocsLink
+from prehole.tui.stops import ARROWS
 from prehole.tui.traffic import clean
 
 if TYPE_CHECKING:
     from prehole.engine.server import ProxyServer
     from prehole.tui.app import PreholeApp
     from prehole.tui.base import Keys
+    from prehole.tui.dig import Dig
 
 _LINE = re.compile(r"(export |set -gx |\$env:)?(\w+)(=| = | )(.*)", re.S)
 HIDDEN = "••••••••"
@@ -80,35 +83,77 @@ def own_certificate(proxy: ProxyServer) -> str:
     )
 
 
-class Choice(Static):
-    """One of a row of options, the chosen one in brackets."""
+class Segments(Widget, can_focus=True):
+    """A few options side by side, one of them chosen: arrows or a click choose another."""
 
-    DEFAULT_CSS = f"""
-    Choice {{ width: auto; height: 1; margin-right: 1; color: {style.MUTED}; }}
-    Choice:hover {{ background: {style.RIM}; color: {style.TEXT}; }}
-    Choice.-chosen {{ color: {style.AMBER}; text-style: bold; }}
-    """
+    DEFAULT_CSS = "Segments { width: auto; height: 1; }"
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("left", "pick(-1)", "choose the one before", show=False),
+        Binding("right", "pick(1)", "choose the next", show=False),
+    ]
 
     class Chosen(Message):
         def __init__(self, group: str, value: str) -> None:
             super().__init__()
             self.group, self.value = group, value
 
-    def __init__(self, group: str, value: str, label: str) -> None:
-        super().__init__(classes=group, markup=False)
-        self.group, self.value, self.label = group, value, label
+    def __init__(self, group: str, key: str, options: dict[str, str]) -> None:
+        super().__init__(id=group)
+        self.group, self.key, self.options = group, key, options
+        self.value = next(iter(options))
+        self.KEYS: Keys = [("←→", group), ("↑↓", "boxes"), ("escape", "up")]
+        self._spans: list[tuple[range, str]] = []
 
-    def choose(self, chosen: bool, label: str = "") -> None:
-        self.label = label or self.label
-        self.set_class(chosen, "-chosen")
-        self.update(f"[{self.label}]" if chosen else f" {self.label} ")
+    def show(self, value: str, options: dict[str, str] | None = None) -> None:
+        self.value, self.options = value, options or self.options
+        self.refresh(layout=True)
 
-    def on_click(self) -> None:
-        self.post_message(self.Chosen(self.group, self.value))
+    def get_content_width(self, container: Size, viewport: Size) -> int:
+        return self._draw().cell_len
+
+    def render(self) -> Text:
+        return self._draw()
+
+    def _draw(self) -> Text:
+        """The key that also changes it, then the options on one band."""
+        out = Text(f"{self.key} ", f"bold {style.AMBER}", no_wrap=True)
+        self._spans = []
+        for value, label in self.options.items():
+            start = out.cell_len
+            if value != self.value:
+                look = f"{style.MUTED} on {style.BAR}"
+            elif self.has_focus:
+                look = f"bold {style.BG} on {style.AMBER}"
+            else:
+                look = f"bold {style.AMBER} on {style.RIM}"
+            out.append(f" {label} ", look)
+            self._spans.append((range(start, out.cell_len), value))
+        return out
+
+    def on_focus(self) -> None:
+        self.refresh()
+
+    def on_blur(self) -> None:
+        self.refresh()
+
+    def action_pick(self, by: int) -> None:
+        values = list(self.options)
+        to = values.index(self.value) + by
+        if 0 <= to < len(values):
+            self.post_message(self.Chosen(self.group, values[to]))
+        else:
+            cast("Dig", self.screen).action_across(by)  # to the other one of these
+
+    def on_click(self, event: events.Click) -> None:
+        for span, value in self._spans:
+            if event.x in span:
+                self.post_message(self.Chosen(self.group, value))
 
 
-class Snippet(Static):
-    """A box of text to paste: a click copies it."""
+class Snippet(Static, can_focus=True):
+    """A box of text to paste: enter, its own key or a click copies it."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("enter", "copy_this", "copy this box")]
 
     class Clicked(Message):
         def __init__(self, what: str) -> None:
@@ -118,18 +163,33 @@ class Snippet(Static):
     def __init__(self, what: str, key: str) -> None:
         super().__init__(id=what, classes="box", markup=False)
         self.what = what
-        self.border_subtitle = f" {key} or click copies "
+        self.key = key
+        self.border_subtitle = f" {key} copies "
         self.copies = ""  # what goes to the clipboard: the real values
 
+    def on_focus(self) -> None:
+        self.border_subtitle = f" enter or {self.key} copies "
+
+    def on_blur(self) -> None:
+        self.border_subtitle = f" {self.key} copies "
+
     def on_click(self, event: events.Click) -> None:
+        self.action_copy_this()
+
+    def action_copy_this(self) -> None:
         self.post_message(self.Clicked(self.what))
 
 
-class ToSettings(Static):
+class ToSettings(Static, can_focus=True):
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("enter", "go", "go to the settings")]
+
     class Clicked(Message):
         pass
 
     def on_click(self) -> None:
+        self.action_go()
+
+    def action_go(self) -> None:
         self.post_message(self.Clicked())
 
 
@@ -138,27 +198,28 @@ class ConnectTab(VerticalScroll, can_focus=True):
 
     DEFAULT_CSS = f"""
     ConnectTab {{ padding: 0 1; scrollbar-size-vertical: 1; }}
-    ConnectTab #choosers {{ height: auto; margin-bottom: 1; layout: horizontal; }}
+    ConnectTab #choosers {{ height: 1; margin: 0 1 1 1; }}
     ConnectTab.-short #choosers {{ margin-bottom: 0; }}
-    ConnectTab .chooser {{ width: auto; height: 1; }}
-    ConnectTab .chooser-name {{ width: auto; margin-right: 1; color: {style.MUTED}; }}
-    ConnectTab #view-chooser {{ margin-right: 3; }}
+    ConnectTab #between {{ width: 1fr; height: 1; }}
     ConnectTab .box {{
         border: round {style.RIM}; border-title-color: {style.MUTED};
         border-subtitle-color: {style.MUTED}; padding: 0 1; height: auto;
     }}
     ConnectTab .box:hover {{ background: {style.PANEL}; border: round {style.MUTED}; }}
-    ConnectTab:focus #vars {{ border: round {style.AMBER}; }}
+    ConnectTab .box:focus {{
+        border: round {style.AMBER}; border-title-color: {style.TEXT};
+        border-subtitle-color: {style.AMBER}; background-tint: 0%;
+    }}
     ConnectTab:focus {{ background-tint: 0%; }}
     ConnectTab #who {{ margin-top: 1; }}
     ConnectTab.-short #who {{ margin-top: 0; }}
     ConnectTab #notice {{ color: {style.GOLD}; margin-bottom: 1; }}
     ConnectTab.-short #notice {{ margin-bottom: 0; }}
-    ConnectTab.-narrow #choosers {{ layout: vertical; }}
     ConnectTab #wsl {{ width: 1fr; height: auto; color: {style.MUTED}; padding: 0 2; }}
     ConnectTab #wsl:hover {{ color: {style.AMBER}; }}
     ConnectTab #to-settings {{ width: auto; }}
     ConnectTab #to-settings:hover {{ background: {style.RIM}; }}
+    ConnectTab #to-settings:focus {{ background: {style.RIM}; color: {style.AMBER}; }}
     """
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("c", "copy('vars')", "copy the variables"),
@@ -169,11 +230,12 @@ class ConnectTab(VerticalScroll, can_focus=True):
         Binding("o", "shell", "show for the next shell"),
         Binding("v", "reveal", "show or hide the password"),
         Binding("g", "new_credentials", "new local credentials"),
+        *ARROWS,
     ]
     system = os.name  # where this prehole runs, which the lines depend on
     TOOL_KEYS: ClassVar[Keys] = [
-        ("c", "copy"),
-        ("r", "command"),
+        ("enter", "copy"),
+        ("↑↓", "boxes"),
         ("t", "view"),
         ("o", "shell"),
         ("v", "reveal"),
@@ -193,19 +255,14 @@ class ConnectTab(VerticalScroll, can_focus=True):
         return cast("PreholeApp", self.app)
 
     def primary(self) -> Widget:
-        return self
+        return next((box for box in self.query(Snippet) if box.display), self)
 
     def compose(self) -> ComposeResult:
         yield Static(id="notice", markup=False)
         with Horizontal(id="choosers"):
-            with Horizontal(id="view-chooser", classes="chooser"):
-                yield Static("show", classes="chooser-name")
-                yield Choice("view", "tool", "tool")
-                yield Choice("view", "curl", "curl")
-            with Horizontal(classes="chooser"):
-                yield Static("for", classes="chooser-name")
-                for kind, label in SHELL_NAMES.items():
-                    yield Choice("shell", kind.value, label)
+            yield Segments("view", "t", {"tool": "tool", "curl": "curl"})
+            yield Static(id="between")
+            yield Segments("shell", "o", self._shells())
         yield Snippet("vars", "c")
         yield DocsLink("", "WSL's default network: 127.0.0.1 is not Windows. guide ↗", id="wsl")
         for what, key in (("set", "s"), ("run", "r"), ("exec", "e")):
@@ -213,12 +270,14 @@ class ConnectTab(VerticalScroll, can_focus=True):
         yield Static(id="who", markup=False)
         yield ToSettings("Change the local prehole security in settings (5).", id="to-settings")
 
+    def _shells(self) -> dict[str, str]:
+        return {kind.value: SHELL_NAMES[kind] for kind in prefs.shells(self.system)}
+
     def on_mount(self) -> None:
         self.refresh_view()
 
     def on_resize(self, event: events.Resize) -> None:
         self.set_class(self.app.size.height < 30, "-short")
-        self.set_class(event.size.width < 76, "-narrow")  # the choosers no longer fit on a line
 
     def refresh_view(self) -> None:
         proxy = self.prehole.supervisor.proxies.get(self.slug)
@@ -230,18 +289,19 @@ class ConnectTab(VerticalScroll, can_focus=True):
         chosen = recipe is not None and needed is None
         self.KEYS = self.TOOL_KEYS if chosen else self.PLAIN_KEYS
         curl = self.curl or not chosen
-        kind = prefs.shell_of(self.prehole.store.home)
-        self.query_one("#view-chooser").display = chosen
+        kind = prefs.shell_of(self.prehole.store.home, self.system)
         self._show_notice(proxy, recipe, needed)
-        for choice in self.query(Choice):
-            if choice.group == "shell":
-                choice.choose(choice.value == kind)
-            elif recipe is not None:
-                name = recipe.tool if choice.value == "tool" else ""
-                choice.choose((choice.value == "curl") == curl, name)
+        view = self.query_one("#view", Segments)
+        view.display = chosen
+        if recipe is not None:
+            view.show("curl" if curl else "tool", {"tool": recipe.tool, "curl": "curl"})
+        self.query_one("#shell", Segments).show(kind.value, self._shells())
         self._show_variables(proxy, recipe, curl, kind)
         self._show_commands(proxy, recipe, curl, kind)
         self.query_one("#wsl").display = shell.beside_windows(kind, self.system)
+        focused = self.screen.focused
+        if isinstance(focused, Snippet | Segments) and not focused.display:
+            self.screen.set_focus(self.primary())  # what had it does not go with this choice
         self._show_who(proxy)
 
     def _show_notice(
@@ -375,15 +435,15 @@ class ConnectTab(VerticalScroll, can_focus=True):
             self.refresh_view()
 
     def action_shell(self) -> None:
-        shells = prefs.SHELLS
-        at = shells.index(prefs.shell_of(self.prehole.store.home))
+        shells = prefs.shells(self.system)
+        at = shells.index(prefs.shell_of(self.prehole.store.home, self.system))
         self._use(shells[(at + 1) % len(shells)])
 
     def _use(self, kind: Shell) -> None:
-        prefs.keep_shell(self.prehole.store.home, kind)
+        prefs.keep_shell(self.prehole.store.home, kind, self.system)
         self.refresh_view()
 
-    def on_choice_chosen(self, message: Choice.Chosen) -> None:
+    def on_segments_chosen(self, message: Segments.Chosen) -> None:
         if message.group == "shell":
             self._use(Shell(message.value))
         else:

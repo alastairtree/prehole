@@ -25,6 +25,7 @@ from prehole.secrets import Secrets
 from prehole.store import StoreError, placeholders
 from prehole.tui.base import every
 from prehole.tui.dialogs import Confirm
+from prehole.tui.stops import ARROWS
 from prehole.tui.traffic import clean
 from prehole.tunnel import TunnelError
 
@@ -89,15 +90,17 @@ class SignInTab(VerticalScroll, can_focus=True):
         Binding("l", "sign_in", "sign in"),
         Binding("u", "renew", "refresh the token now"),
         Binding("o", "sign_out", "sign out"),
+        Binding("enter", "screen.step(1)", "into the page", show=False),
+        *ARROWS,
     ]
     OAUTH_KEYS: ClassVar[Keys] = [
+        ("←→", "tabs"),
         ("l", "sign in"),
         ("u", "refresh now"),
         ("o", "sign out"),
-        ("1", "traffic"),
         ("escape", "climb up"),
     ]
-    OTHER_KEYS: ClassVar[Keys] = [("1", "traffic"), ("escape", "climb up")]
+    OTHER_KEYS: ClassVar[Keys] = [("←→", "tabs"), ("↑↓", "keys"), ("escape", "climb up")]
     INPUT_KEYS: ClassVar[Keys] = [("enter", "save"), ("escape", "leave the field")]
 
     def __init__(self, slug: str) -> None:

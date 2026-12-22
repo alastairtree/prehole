@@ -231,9 +231,15 @@ def duplicate(app: PreholeApp, slug: str) -> None:
 def remove(app: PreholeApp, slug: str) -> None:
     from prehole.tui.dialogs import Confirm
 
+    name = shorten(_named(app, slug), 40)
+
     async def work() -> None:
         app.store.delete(slug)
+        for screen in app.screen_stack:
+            if getattr(screen, "slug", "") == slug:
+                screen.__dict__["deleted_here"] = True  # it need not say that someone did
         await app.supervisor.refresh()
+        app.notify(f"the {name} proxy is deleted", timeout=3, markup=False)
 
     def answered(yes: bool | None) -> None:
         if yes:
@@ -241,9 +247,10 @@ def remove(app: PreholeApp, slug: str) -> None:
 
     app.push_screen(
         Confirm(
-            f"fill in {shorten(_named(app, slug), 40)}?",
-            "The profile and its secrets are removed. The logs are kept.",
-            "fill it in",
+            f"fill in {name}'s hole?",
+            "The proxy's settings, secrets and sign-in are deleted. This cannot be undone. "
+            "Its logs are kept.",
+            f"delete {name} proxy",
         ),
         answered,
     )
@@ -381,7 +388,7 @@ class ProxyCard(Card):
         Binding("e", "edit", "edit settings"),
         Binding("s", "share", "share"),
         Binding("T", "tunnel", "try the tunnel again"),
-        Binding("delete", "remove", "fill it in (remove)"),
+        Binding("delete,backspace", "remove", "delete it (asks first)"),
     ]
 
     def __init__(self, slug: str) -> None:
@@ -418,6 +425,8 @@ class ProxyCard(Card):
             ("c", "connect"),
             third,
             ("n", "new"),
+            # where there is room: it is in the settings and in ctrl+p too
+            *([("delete", "delete")] if self.app.size.width >= 100 else []),
         ]
 
     def compose(self) -> ComposeResult:
@@ -588,7 +597,7 @@ class BrokenCard(Card):
     KEYS: ClassVar[Keys] = [("c", "copy path"), ("delete", "remove"), ("n", "new")]
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("c", "copy_path", "copy the file's path"),
-        Binding("delete", "remove", "remove the file"),
+        Binding("delete,backspace", "remove", "remove the file"),
     ]
 
     def __init__(self, broken: Broken) -> None:

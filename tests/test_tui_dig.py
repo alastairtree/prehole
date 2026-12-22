@@ -25,7 +25,7 @@ from prehole.store import Store
 from prehole.tui.app import PreholeApp
 from prehole.tui.base import KeyBar
 from prehole.tui.card import ProxyCard
-from prehole.tui.connect import HIDDEN, ConnectTab, Snippet
+from prehole.tui.connect import HIDDEN, ConnectTab, Segments, Snippet
 from prehole.tui.dialogs import Confirm
 from prehole.tui.dig import Dig
 from prehole.tui.prefs import keep_shell, shell_of
@@ -189,7 +189,7 @@ async def test_tabs_and_connect(store, backend):
     async with app.run_test(size=(80, 24)) as pilot:
         screen = await dug(app, pilot, slug)
         await pilot.press("2")
-        await until(pilot, lambda: isinstance(screen.focused, ConnectTab))
+        await until(pilot, lambda: screen.focused is box(app, "vars"))
         password = app.supervisor.proxies[slug].secrets.local_password
         assert HIDDEN in text_of(app, "#vars") and password not in text_of(app, "#vars")
         await pilot.press("v")
@@ -198,7 +198,7 @@ async def test_tabs_and_connect(store, backend):
         assert password in app.clipboard
         await pilot.press("g", "tab", "enter")
         await until(pilot, lambda: app.supervisor.proxies[slug].secrets.local_password != password)
-        assert screen.query_one(KeyBar).keys[0] == ("c", "copy")
+        assert screen.query_one(KeyBar).keys[0] == ("enter", "copy")
         # one view only, so no key to switch it
         assert ("t", "view") not in screen.query_one(KeyBar).keys
 
@@ -491,17 +491,18 @@ async def test_connect_shows_the_tool_or_curl_for_the_chosen_shell(store, backen
         assert app.clipboard == before
 
         # a click does what the keys do
-        await pilot.click(".shell")  # the first of them: PowerShell
-        await until(pilot, lambda: "$env:PREHOLE_URL" in text_of(app, "#vars"))
-        await pilot.click(".view")
-        await until(pilot, lambda: "$env:GITHUB_API_URL" in text_of(app, "#vars"))
+        await pilot.click("#shell", offset=(3, 0))  # the first of them: bash
+        await until(pilot, lambda: "export PREHOLE_URL" in text_of(app, "#vars"))
+        await pilot.press("o")
+        await pilot.click("#view", offset=(3, 0))
+        await until(pilot, lambda: "set -gx GITHUB_API_URL" in text_of(app, "#vars"))
         await pilot.click("#exec")
         await until(pilot, lambda: app.clipboard.startswith("prehole exec gh -- gh repo"))
         await pilot.click("#to-settings")
         await until(pilot, lambda: app.screen.query_one(TabbedContent).active == "settings")
 
     kept = store.home.root / "ui.json"
-    assert shell_of(store.home) is Shell.powershell
+    assert shell_of(store.home) is Shell.fish
     if os.name == "posix":
         assert kept.stat().st_mode & 0o777 == 0o600
     kept.write_text("{broken")
@@ -526,7 +527,7 @@ async def test_a_recipe_without_a_tool_has_no_chooser(store, backend):
     app = PreholeApp(store)
     async with app.run_test(size=(80, 24)) as pilot:
         await dug(app, pilot, slug, "connect")
-        assert not app.screen.query_one("#view-chooser").display
+        assert not app.screen.query_one("#view").display
         shown = text_of(app, "#vars")
         assert "MINE_URL" in shown and "PREHOLE_PASSWORD" in shown
         assert "this profile's own" in box(app, "vars").border_title
@@ -553,7 +554,7 @@ async def test_connect_says_when_the_local_sign_in_breaks_the_tool(store, backen
         await dug(app, pilot, slug, "connect")
         assert app.screen.query_one("#notice").display
         assert said in text_of(app, "#notice")
-        assert not app.screen.query_one("#view-chooser").display
+        assert not app.screen.query_one("#view").display
         shown = text_of(app, "#vars")
         assert "PREHOLE_URL" in shown and "MINE" in shown
         assert "GITHUB" not in shown and "PREFECT" not in shown
@@ -564,7 +565,7 @@ async def test_connect_says_when_the_local_sign_in_breaks_the_tool(store, backen
         await app.supervisor.refresh()
         app.screen.query_one(ConnectTab).refresh_view()
         assert not app.screen.query_one("#notice").display
-        assert app.screen.query_one("#view-chooser").display
+        assert app.screen.query_one("#view").display
 
 
 def test_the_sign_in_a_recipe_needs_comes_from_its_variables():
@@ -655,8 +656,11 @@ async def test_every_shell_can_be_clicked_on_a_narrow_screen(store, backend):
     app = PreholeApp(store)
     async with app.run_test(size=(60, 30)) as pilot:
         await dug(app, pilot, slug, "connect")
-        for choice in app.screen.query(".shell"):
-            assert 0 < choice.region.right <= 60
+        shell = app.screen.query_one("#shell", Segments)
+        assert shell.region.right <= 60 and len(shell.options) == 4
+        for value, at in zip(shell.options, (5, 18, 24, 30), strict=True):
+            await pilot.click(shell, offset=(at, 0))
+            await until(pilot, lambda value=value: shell.value == value)
 
 
 async def test_settings_keep_what_was_not_changed(store, backend):

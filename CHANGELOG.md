@@ -9,11 +9,22 @@
   machine* group in the settings with a test, questions for host keys, passwords and codes, and the
   far machine's name in the proxy's hole. `T` tries a tunnel again.
 - `prehole tunnel NAME` connects, asks what must be asked and checks that the backend answers.
+- The arrow keys go everywhere inside a proxy: ← and → through its tabs, ↓ into a page and ↑ back out. Whatever has the
+  focus shows it, from the moment a screen opens.
+- `space` opens or shuts the proxy on every page about it, not on the surface only. On *rules*, `r` now switches read-only.
+- *connect* has its choices side by side, the tool on the left and the shell on the right, for the arrow keys or a click. `enter`
+  copies a box.
+- PowerShell comes first on Windows and last elsewhere, where looking at it no longer makes it the shell *connect* starts with.
+- Delete a proxy from any of its pages: `delete` or `backspace`, or the button at the end of its settings. The button says
+  what it does.
 - An address in a notice links to all of it, also where it wraps.
 - *An API behind single sign-on* comes second in the list of what to connect to, and `prehole add` says what the
   identity provider needs when it found one.
 - New guides: [An API behind single sign-on](https://alastairtree.github.io/prehole/guides/single-sign-on/) and
   [Share a proxy](https://alastairtree.github.io/prehole/guides/sharing/).
+- In *settings*, why a value was not saved no longer disappears when the one before it was.
+- In *settings*, one label is lit: that of the setting in use.
+- Quitting, or climbing, while a question is just opening no longer ends in an error.
 
 ## 0.3.0
 
@@ -34,7 +45,6 @@ Now on PyPI: `uv tool install prehole`.
   [GitHub, OpenAI and Anthropic](https://alastairtree.github.io/prehole/guides/tools/).
 - `prehole env --host` and `--shell docker`, for tools on the other side of WSL or in a container.
 - A long backend address in *settings* is no longer hidden by a scroll bar.
-- In *settings*, why a value was not saved no longer disappears when the one before it was.
 - Shutting a proxy that serves https no longer fails when a connection has just closed.
 - Field notes are now the prehole exploration guide.
 - An imported profile can no longer set a variable to an address that is not the proxy's own.

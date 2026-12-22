@@ -226,6 +226,8 @@ class TrafficList(ScrollView, can_focus=True):
         Binding("home", "to(0)", "first", show=False),
         Binding("end", "to(-1)", "last", show=False),
         Binding("enter", "open", "look inside", show=False),
+        Binding("left", "screen.across(-1)", "tab to the left", show=False),
+        Binding("right", "screen.across(1)", "tab to the right", show=False),
     ]
 
     class Opened(Message):
@@ -519,7 +521,6 @@ class TrafficTab(Vertical):
         ("slash", "filter"),
         ("h", "history"),
         ("f", "follow"),
-        ("2", "connect"),
         ("escape", "up"),
     ]
     DAY_KEYS: ClassVar[Keys] = [

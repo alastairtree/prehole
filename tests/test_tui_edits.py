@@ -102,7 +102,7 @@ async def test_read_only_does_not_write_the_lists(store):
         profile = store.load(slug)
         profile.policy.allow = ["/keep/**"]
         store.save(slug, profile)  # the app has not noticed yet
-        await pilot.press("space")
+        await pilot.press("r")
         await until(pilot, lambda: store.load(slug).policy.read_only)
         assert store.load(slug).policy == Policy(read_only=True, allow=["/keep/**"])
 

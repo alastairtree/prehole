@@ -591,6 +591,7 @@ class Request(DepthScreen):
         Binding("x", "refuse", "refuse calls like this"),
         Binding("p", "again", "send it again"),
         Binding("b", "bytes", "bytes"),
+        Binding("space", "open_shut", "open or shut the proxy"),
         Binding("escape", "climb", "climb up"),
     ]
     KEYS = [
@@ -700,7 +701,7 @@ class Request(DepthScreen):
         self.prehole.copy(command, "curl command")
 
     def action_bytes(self) -> None:
-        self.app.push_screen(Bytes(self.shot))
+        self.app.push_screen(Bytes(self.shot, self.slug))
 
     def action_allow(self) -> None:
         self._add_rule(allow=True)
@@ -886,13 +887,15 @@ class Bytes(DepthScreen):
     """
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("s", "swap", "the other side"),
+        Binding("space", "open_shut", "open or shut the proxy"),
         Binding("escape,b", "climb", "climb up"),
     ]
     KEYS = [("s", "request / response"), ("escape", "climb up")]
 
-    def __init__(self, shot: Shot) -> None:
+    def __init__(self, shot: Shot, slug: str) -> None:
         super().__init__()
         self.shot = shot
+        self.slug = slug
         self.side = "response" if shot.response.body else "request"
 
     @property

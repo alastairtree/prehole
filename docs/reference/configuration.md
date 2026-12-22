@@ -41,7 +41,7 @@ In the tables below, **In the UI** is the label to look for. A label alone is on
 | --- | --- | --- | --- |
 | `name`{ #name } | the host name | name | The friendly name |
 | `url`{ #url } |  | backend address | The backend, with an optional base path. A request for `/x` goes to `<url>/x` |
-| `enabled`{ #enabled } | `true` | open (also ++space++ on the surface) | Start it when prehole starts |
+| `enabled`{ #enabled } | `true` | open (also ++space++ on any page about the proxy) | Start it when prehole starts |
 | `recipe`{ #recipe } |  | - | The recipe it was made from |
 | `notes`{ #notes } |  | notes | Anything you want to remember |
 

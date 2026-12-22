@@ -8,6 +8,8 @@ request leaves from the far end. Nothing needs installing over there.
 your tool ──> prehole on your machine ══ ssh ══> server ──> the API
 ```
 
+![Requests going through a machine called bastion to an API only it can reach](../assets/shots/tunnel.png)
+
 ## Quick start
 
 In the terminal UI, press ++n++ for a new proxy. On *Where is it?*, give the address as the server
@@ -53,6 +55,8 @@ from** replaces the key and jump rows too; a plain `me@server` leaves them as th
 works without anything here.
 
 ## Host keys
+
+![The question about a machine prehole has not met](../assets/shots/tunnel-key.png)
 
 The first time you connect to a machine, prehole shows its key's fingerprint. Compare it with what
 the machine's owner gives you, or run `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the

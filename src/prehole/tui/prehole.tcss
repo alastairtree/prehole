@@ -51,13 +51,14 @@ Button:focus { background: $accent; color: $background; text-style: bold; backgr
 
 Switch { background: $panel; }
 
-/* tabs: words on a thin rule, the current one in amber */
+/* tabs: words on a thin rule. The current one is lit while the page as a whole has the focus */
 Tabs { background: $background; }
 Tab { color: $muted; padding: 0 2; }
-Tab.-active { color: $accent; text-style: bold; }
+Tab.-active { color: $foreground; text-style: bold; }
+.at-tabs Tab.-active { background: $rim; color: $accent; }
 Tab:hover { color: $foreground; }
-Tabs:focus .-active { background: $rim; color: $accent; }
-Underline > .underline--bar { color: $accent; background: $rim; }
+Underline > .underline--bar { color: $muted; background: $rim; }
+.at-tabs Underline > .underline--bar { color: $accent; }
 
 /* tables */
 DataTable { background: $background; background-tint: transparent; }

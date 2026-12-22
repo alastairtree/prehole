@@ -27,13 +27,17 @@ from aiohttp import web
 
 from prehole.engine.events import Event
 from prehole.engine.server import ProxyServer
+from prehole.paths import Home
 from prehole.profile import OAuth, Profile
 from prehole.recipes import RECIPES
 from prehole.secrets import Secrets, Token
 from prehole.store import Store
 from prehole.tui.app import PreholeApp
 from prehole.tui.card import ProxyCard, share
+from prehole.tui.connect import Snippet
 from prehole.tui.dialogs import ImportProfile
+from prehole.tui.tunnel import Ask
+from prehole.tunnel import TunnelState
 
 HERE = Path(__file__).parent
 FPS = 10
@@ -206,6 +210,67 @@ async def main(what: str, out: Path) -> None:
         if what == "demo":
             await asyncio.to_thread(animate, Path(folder), out)
     await runner.cleanup()
+    if what == "shots":
+        with tempfile.TemporaryDirectory() as folder:
+            await far_away(Path(folder), out)
+
+
+async def far_away(folder: Path, out: Path) -> None:
+    """A proxy that sends from another machine: the first question, and then traffic through it."""
+    sys.path.insert(0, str(HERE.parent / "tests"))
+    from fake_ssh import FakeSsh
+
+    runner = web.ServerRunner(web.Server(backend))
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    ssh = await FakeSsh(password="kept-by-prehole").start()
+    ssh.names["billing.internal"] = "127.0.0.1"  # only the server knows this name
+    person = folder / "person"
+    (person / ".ssh").mkdir(parents=True)
+    host = f"Host bastion\n  HostName 127.0.0.1\n  Port {ssh.port}\n"
+    (person / ".ssh" / "config").write_text(host, encoding="utf-8")
+    os.environ["HOME"] = os.environ["USERPROFILE"] = str(person)
+    os.environ.pop("SSH_AUTH_SOCK", None)
+
+    store = Store(Home(folder / "home").ensure())
+    keys = Secrets.generate()
+    keys.values["ssh_password"] = "kept-by-prehole"
+    billing = Profile(name="Billing", url=f"http://billing.internal:{port}")
+    billing.tunnel.via = "ada@bastion"
+    billing.policy.read_only = True
+    store.create(billing, keys, slug="billing")
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 34)), aiohttp.ClientSession() as session:
+        camera = Camera(app, folder, port)
+        await seen(lambda: isinstance(app.screen, Ask))
+        await asyncio.sleep(0.6)
+        camera.shoot(out / "tunnel-key.png")
+        app.screen.query_one("#yes").press()
+        proxy = app.supervisor.proxies["billing"]
+        await seen(lambda: proxy.tunnel_status().state is TunnelState.OPEN and proxy.port)
+        await app.supervisor.refresh()  # a change it finds later would undo the next line
+        proxy = app.supervisor.proxies["billing"]
+        proxy.profile = proxy.profile.model_copy(update={"url": "http://billing.internal"})
+        app.dig("billing")
+        paths = ("/invoices?month=12", "/invoices/8412", "/customers/77", "/missing")
+        for n in range(24):
+            method = "DELETE" if n % 9 == 5 else "GET"
+            await call(proxy, session, method, paths[n * 7 % 4])
+        await asyncio.sleep(0.6)
+        camera.shoot(out / "tunnel.png")
+    camera.develop(1.5)
+    await ssh.stop()
+    await runner.cleanup()
+
+
+async def seen(condition) -> None:
+    for _ in range(100):
+        if condition():
+            return
+        await asyncio.sleep(0.1)
+    raise TimeoutError("it never showed")
 
 
 async def shots(app, pilot, session, camera: Camera, out: Path) -> None:
@@ -239,6 +304,7 @@ async def shots(app, pilot, session, camera: Camera, out: Path) -> None:
     await pilot.press("escape", "escape", "escape")
     await asyncio.sleep(0.5)
     app.dig("github", "connect")
+    await seen(lambda: isinstance(app.focused, Snippet))
     await asyncio.sleep(0.6)
     camera.shoot(out / "connect.png")
     await pilot.press("escape")

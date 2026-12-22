@@ -37,6 +37,8 @@ prehole exec reports -- claude "What changed in this week's report?"
 - **Say no.** Read-only with one key. Allow and deny lists by path. A refused request never leaves
   your machine.
 - **Keep the keys.** API keys and tokens go in at prehole and stay there.
+- **Reach what only a server can.** [Send requests through ssh](guides/ssh-tunnel.md) with `--via me@server`; the tool still
+  talks to a local port.
 - **Set it up once, for everyone.** [Share a proxy](guides/sharing.md) as a link: address, sign-in and rules, none of
   your secrets.
 

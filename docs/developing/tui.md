@@ -26,8 +26,8 @@ bytes. Each screen shows less than it knows, and one key goes deeper.
   On the surface there is nothing to name, so it is `◉ prehole` alone and `▽ surface level`. A
   click on a name (or `prehole`) climbs there, a click on the level indicator opens "where am i";
   both light up under the mouse. From 30 rows up there is a blank line under it.
-- The bottom line is always the same `KeyBar`: at most seven keys for what is focused, amber key +
-  muted word, `? more` last (not while a text field has the focus, where `?` types). A click on a
+- The bottom line is always the same `KeyBar`: the keys for what is focused, no more than fit in 80
+  columns, amber key + muted word, `? more` last (not while a text field has the focus, where `?` types). A click on a
   key does what the key does; a range like `1-5` is muted and is not a button. Everything else is
   in `?` and the command palette (`ctrl+p`).
 - Climbing (a crumb, "where am i", or `esc` from a level that can hold something typed) goes
@@ -72,7 +72,8 @@ the whole card border title carries `⊘`. Writes allowed is not badged.
 
 Keys: `enter` dig in, `space` open/shut, `n` new, `l` sign in (or, when a key is missing, go and
 give it; not shown when there is neither), `c` connect (copy env), `r`
-read-only on/off, `T` try the tunnel (it takes `r`'s place in the key bar while one is stuck), `d` duplicate, `e` edit settings, `s` share, `delete` fill in (remove, asks).
+read-only on/off, `T` try the tunnel (it takes `r`'s place in the key bar while one is stuck), `d` duplicate, `e` edit settings, `s` share, `delete` or
+`backspace` delete (asks: "fill in GitHub's hole?", and the button says "delete GitHub proxy").
 
 **First start** (no profiles): the big hole fades in, one sentence of what prehole is for, and
 `enter` starts the wizard. No empty tables, ever.
@@ -93,8 +94,9 @@ and `enter` opens it. Sensible defaults everywhere, so `enter` all the way throu
   and empties the files, the table and the counters. Header line: per-method counts, statuses, p50/p95,
   and at its right end a muted `clear X` that does the same on a click.
 - *Connect*: two choosers, the tool or plain curl (`t`, only for a recipe with a tool) and the
-  shell (`o`: PowerShell, bash / zsh, fish, `.env`; kept in `ui.json`). Then boxes that copy when
-  clicked: that view's variables (`c`), the line that sets them all (`s`), a command to run then
+  shell (`o`: bash / zsh, fish, `.env`, PowerShell; PowerShell first on Windows; the choice is kept in
+  `ui.json`, but for PowerShell away from Windows, which lasts for the run). Then boxes that copy when
+  focused (`enter`) or clicked: that view's variables (`c`), the line that sets them all (`s`), a command to run then
   (`r`) and one through `prehole exec` (`e`); for `.env` the variables only. Below, what the local
   credentials are for; `v` shows the password, `g` makes new ones.
   Nothing is offered that cannot work, and a gold line says why: a recipe's variables need one way
@@ -106,7 +108,7 @@ and `enter` opens it. Sensible defaults everywhere, so `enter` all the way throu
 - *Backend sign-in* (OAuth) or *backend credentials* (headers): a line saying these go on every
   request to the backend and never reach a tool; then who, since when, a bar of the token's remaining
   life, when the session must end, `l` sign in, `u` refresh now, `o` sign out.
-- *Rules*: read-only switch, allow and deny lists to edit, and a "try it" line: type
+- *Rules*: read-only switch (`r`), allow and deny lists to edit, and a "try it" line: type
   `DELETE /api/x`, see the verdict and the rule while typing.
 - *Settings*: everything else, grouped, plain-language labels, each with one line of help. Saved
   and applied as you leave a field; errors in place. Tables (added headers, variables for tools)
@@ -116,6 +118,16 @@ and `enter` opens it. Sensible defaults everywhere, so `enter` all the way throu
   `docs ↗`; the bottom right corner names the file key of the setting you are on, and `k` (`f1`
   while typing) or a click opens it in `docs/reference/configuration.md`, where every setting has
   an anchor and its label here (`tests/test_docs.py` holds the two together).
+
+**Keys inside a proxy** (`tui/stops.py`, `Dig`): the page itself (`primary()`) takes the focus when a
+tab opens, shown by an amber tab (`at-tabs`), unless something in it is worth starting on: a row of
+traffic, the first box of *connect*. `left`/`right` change tabs, or move between things side by side in a page, but do nothing on a lone switch
+or list, which would be too easily left by mistake;
+in the traffic table that is from any row, as `up`
+and `down` go through the requests. Elsewhere `down` goes line by line through the focus chain and `up` goes back, ending at the tabs. A control
+that has its own use for an arrow keeps it until its edge (`Lines`, `Segments`); a `Select` opens with `enter` (`Pick`).
+`space` opens or shuts the proxy on every screen that has a `slug`, except where a switch, a list or a
+field takes it (`takes_space`). Anything that can have the focus must show that it has it.
 
 **Tunnels** (`tui/tunnel.py`): a proxy that sends from another machine has that machine in its
 hole, `╌╌(◉ bastion)╌╌`: amber open, gold connecting or retrying (`✕`), rose when it needs a person.
@@ -162,6 +174,8 @@ Slow imports that the first frame does not need belong inside the function that 
   most 15 refreshes a second. A flood of requests must not make the UI lag or the proxies slow:
   300 requests a second is the test.
 - Works at 80×24, looks its best at 120×36. No layout overflow at either.
+- Whatever opens gives the focus to something that shows it, and arrows reach every control
+  (`tests/test_tui_keys.py`).
 - Every action is an `action_*` with a binding and a command palette entry. The palette takes the
   described, shown bindings of the screen and of the focused widget and its parents by itself.
 - One level per proxy: digging into one that is open climbs back to it.

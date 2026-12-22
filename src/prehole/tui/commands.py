@@ -50,7 +50,7 @@ def commands(app: PreholeApp) -> Iterator[Command]:
         yield f"{name}: duplicate", "a second one like it", partial(card.duplicate, app, slug)
         yield f"{name}: edit settings", "everything about it", partial(app.dig, slug, "settings")
         yield f"{name}: share", "a link without any secrets", partial(card.share, app, slug)
-        yield f"{name}: fill in (remove)", "asks first", partial(card.remove, app, slug)
+        yield f"{name}: delete", "asks first", partial(card.remove, app, slug)
     yield "new proxy", "dig a new hole", app.new_proxy
     yield "prehole exploration guide", "what you have found so far", app.action_exploration_guide
     yield "where am i", "the levels of the hole, and yours", app.action_where_am_i
