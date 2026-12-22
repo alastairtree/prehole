@@ -155,8 +155,9 @@ async def test_space_shuts_and_opens_at_once(store, backend):
         assert store.load(slug).enabled is False
         screen = surface_of(app)
         await until(pilot, lambda: focused(app).has_class("shut"))
-        assert focused(app).outer_size.height == 4  # two lines and the border
-        assert ("space", "open") in screen.query_one(KeyBar).keys
+        # two lines and the border, once the screen is laid out again
+        await until(pilot, lambda: focused(app).outer_size.height == 4)
+        await until(pilot, lambda: ("space", "open") in screen.query_one(KeyBar).keys)
         await pilot.press("space")
         await until(pilot, lambda: listening(port), timeout=2)
         await until(pilot, lambda: not focused(app).has_class("shut"))
@@ -629,3 +630,16 @@ async def test_many_timers_leave_threads_for_others_and_end(store, backend):
             app.set_interval(30, lambda: None)
         await pilot.pause()
         assert await asyncio.wait_for(asyncio.to_thread(lambda: "ran"), 5) == "ran"
+
+
+async def test_a_long_rule_does_not_put_a_bar_under_the_list(store, backend):
+    slug = add(store, "Alpha", backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.focused, ProxyCard))
+        app.dig(slug, "rules")
+        await until(pilot, lambda: bool(app.screen.query("RulesTab TextArea")))
+        box = app.screen.query("RulesTab TextArea").first(TextArea)
+        box.text = "GET /" + "long/" * 40
+        await until(pilot, lambda: box.show_horizontal_scrollbar)
+        assert box.scrollbar_size_horizontal == 0

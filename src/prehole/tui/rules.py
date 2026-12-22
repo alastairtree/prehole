@@ -89,7 +89,7 @@ class RulesTab(Vertical):
     RulesTab TextArea {{
         width: 1fr; height: 1fr; border: round {style.RIM}; padding: 0 1; margin-right: 1;
         background: {style.BG}; border-title-color: {style.MUTED};
-        border-subtitle-color: {style.MUTED}; scrollbar-size-horizontal: 0 !important;
+        border-subtitle-color: {style.MUTED};
     }}
     RulesTab TextArea:focus {{
         border: round {style.AMBER}; background-tint: 0%; border-title-color: {style.TEXT};

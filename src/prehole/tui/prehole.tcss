@@ -86,3 +86,8 @@ CommandPalette SearchIcon { display: none; }
 CommandPalette #--results { border: none; }
 CommandPalette CommandList { background: $panel; border: round $rim; max-height: 70vh; }
 CommandPalette CommandList > .option-list--option-highlighted { background: $rim; }
+
+/* here, because the rule for everything above wins over a widget's own styles */
+RulesTab TextArea {
+    scrollbar-size-horizontal: 0;
+}
