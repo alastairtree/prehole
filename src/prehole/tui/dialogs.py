@@ -121,7 +121,8 @@ class Dialog(ModalScreen[Result], Generic[Result]):
         yield from ()
 
     def on_mount(self) -> None:
-        if not self.answered:  # else it was taken away while it was opening, and holds nothing
+        # else it was taken away, or the app was left, while it opened: not all of it is there
+        if self.is_attached and not (self._pruning or self.answered):
             self.opened()
 
     def opened(self) -> None:

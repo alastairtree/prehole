@@ -15,7 +15,7 @@ from textual.widgets import Input, OptionList, Static, TabbedContent, TextArea
 from prehole.engine.events import Event, EventKind, Exchange
 from prehole.engine.server import ProxyState
 from prehole.paths import Home
-from prehole.profile import Headers, LocalAuth, OAuth, Policy, Profile
+from prehole.profile import Headers, LocalAuth, Logging, OAuth, Policy, Profile
 from prehole.secrets import Secrets, Token
 from prehole.shell import assign, current
 from prehole.store import Store
@@ -356,7 +356,8 @@ async def test_nothing_overflows(store, size):
 
 
 async def test_a_flood_stays_responsive(store, backend):
-    slug = add(store, "Alpha", backend)
+    # about the screen: without the access log, which writes 1000 lines at the disk's own pace
+    slug = add(store, "Alpha", backend, logging=Logging(access=False))
     app = PreholeApp(store)
     async with app.run_test(size=(120, 36)) as pilot:
         await until(pilot, lambda: isinstance(app.focused, ProxyCard))

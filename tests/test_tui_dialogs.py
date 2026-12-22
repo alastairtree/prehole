@@ -261,7 +261,8 @@ async def test_dialogs_draw_outside_text_harmlessly(store):
 
 @pytest.mark.parametrize("name", ["Confirm", "SignIn", "AskSecrets", "ImportProfile", "WhereAmI"])
 @pytest.mark.parametrize("turns", range(4))
-async def test_a_dialog_can_be_taken_away_while_it_opens(store, name, turns):
+@pytest.mark.parametrize("how", ["pop", "quit", "exit"])
+async def test_a_dialog_can_be_taken_away_while_it_opens(store, name, turns, how):
     store.create(Profile(name="a", url="http://127.0.0.1:9"), slug="a")
     dialog = {
         "Confirm": lambda: Confirm("sure?", "really", "yes"),
@@ -275,6 +276,12 @@ async def test_a_dialog_can_be_taken_away_while_it_opens(store, name, turns):
         app.push_screen(dialog)
         for _ in range(turns):
             await asyncio.sleep(0)
-        app.pop_screen()
-        await pilot.pause()
-        assert app.screen is surface
+        if how == "pop":
+            app.pop_screen()
+            await pilot.pause()
+            assert app.screen is surface
+        elif how == "quit":
+            await app.action_quit()
+        else:
+            app.exit()
+    assert not app.return_code  # 1 is for an error that stopped it

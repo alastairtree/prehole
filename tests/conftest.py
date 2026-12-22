@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -11,6 +12,9 @@ from typing import Any
 import aiohttp
 import pytest
 from aiohttp import web
+from textual._context import active_app
+from textual._wait import wait_for_idle
+from textual.pilot import Pilot, WaitForScreenTimeout
 
 from prehole.auth.base import Authenticator
 from prehole.engine.events import Bus, Event, EventKind, Exchange
@@ -27,6 +31,31 @@ def _ports_of_this_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     """Tests that run in parallel must not both find the same port free, then both open it."""
     worker = int(os.environ.get("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw"))
     monkeypatch.setattr("prehole.store.FIRST_PROXY_PORT", FIRST_PROXY_PORT + 300 * worker)
+
+
+@pytest.fixture(autouse=True)
+def _keys_are_dealt_with(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the next key to an app only once it is done with the last one.
+
+    Textual's own wait goes by how busy the processor is, which on Windows is told in steps of
+    16 ms and on a loaded machine says little.
+    """
+
+    async def wait(*sleeps: float) -> None:
+        app = active_app.get()
+        calm = 0
+        for _ in range(100):
+            await asyncio.sleep(0)
+            with contextlib.suppress(WaitForScreenTimeout):  # one of them waits for the test
+                await Pilot(app)._wait_for_screen(timeout=1)
+            pumps = [app, *app._registry]
+            calm = calm + 1 if all(p.message_queue_size == 0 for p in pumps) else 0
+            if calm == 3 or app._exit:
+                break
+        await wait_for_idle(*sleeps)
+
+    monkeypatch.setattr("textual.app.wait_for_idle", wait)
+    monkeypatch.setattr("textual.pilot.wait_for_idle", wait)
 
 
 class Backend:

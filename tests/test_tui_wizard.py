@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import ssl
+import time
 from contextlib import asynccontextmanager
 
 import pytest
@@ -72,17 +73,24 @@ def test_what_counts_as_an_address():
     assert full_url("example.com/x") == "https://example.com/x"
 
 
+async def until(pilot, condition, timeout: float = 8) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        await pilot.pause(0.02)
+
+
 async def test_enter_all_the_way(store, backend):
     async with wizard(store) as (app, pilot):
         await address(app, pilot, backend.url)
         assert "without asking for credentials" in text(app, "#probe")
         await pilot.press("enter")
-        assert "leash" in text(app, "#question")  # nothing to ask for a key
+        # nothing to ask for a key
+        await until(pilot, lambda: "leash" in text(app, "#question"))
         await pilot.press("enter")
-        assert app.screen.query_one("#name", Input).value == "127.0.0.1"
+        await until(pilot, lambda: app.screen.query_one("#name", Input).value == "127.0.0.1")
         await pilot.press("enter")
-        await pilot.pause()
-        assert isinstance(app.screen, Dig)
+        await until(pilot, lambda: isinstance(app.screen, Dig))
         slug, profile = only_profile(store)
         assert app.supervisor.proxies[slug].state is ProxyState.RUNNING
     assert profile.url == backend.url
