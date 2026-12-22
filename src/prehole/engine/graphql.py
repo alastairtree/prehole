@@ -11,19 +11,20 @@ import re
 
 from multidict import CIMultiDictProxy
 
-from .body import REPLAY_LIMIT
+from .policy import FRAMING_HEADERS
 
 _ENVELOPE = frozenset({"query", "variables", "operationName", "extensions"})
 # Control characters, and what some lexers take for a new line and others do not: a comment or a
 # string could end in a different place for the backend than here. A lone \r is one of these.
 _AMBIGUOUS = re.compile(r"[^\t\n\r\x20-\x7e\xa0-\u2027\u202a-\ud7ff\ue000-\ufefe\uff00-\U0010ffff]")
 _LONE_RETURN = re.compile(r"\r(?!\n)")
+# Servers disagree about where a block string ends. What follows could be a mutation to them and
+# text to us, so none is allowed.
+_BLOCK = '"""'
 # Every repetition is possessive: the alternatives never overlap, so there is nothing to go back to.
 _TOKEN = re.compile(
     r"""
     (?P<skip> [ \t,\r\n]++ | \#[^\r\n]*+ )
-    # a backslash only as \""", and no fourth quote: lexers disagree about both
-  | (?P<block> \"\"\" (?: [^"\\] | \\\"\"\" | "(?!"") )*+ \"\"\"(?!") )
   | (?P<string> "(?!"") (?: [^"\\\r\n] | \\["\\/bfnrt] | \\u[0-9a-fA-F]{4} )*+ " )
   | (?P<name> [_A-Za-z][_0-9A-Za-z]*+ )
     # "1mutation" is an error to some and two words to others
@@ -34,6 +35,7 @@ _TOKEN = re.compile(
 )
 # A JSON string, closed or not, or a bracket outside one
 _JSON_MARK = re.compile(rb'"(?:[^"\\]|\\.)*+"?|[\[{\]}]', re.DOTALL)
+_LARGEST = 256 * 1024  # reading it holds up every other request
 _DEEPEST = 100  # far more than a person's variables, far less than any parser's own limit
 _CLOSERS = {"{": "}", "(": ")", "[": "]"}
 _Tokens = list[str]  # names and marks as written; a string is '"' and a number "0"
@@ -43,6 +45,9 @@ def json_only(headers: CIMultiDictProxy[str]) -> bool:
     """The headers leave the backend one way to read the body: as plain UTF-8 JSON."""
     types = headers.getall("Content-Type", [])
     if len(types) != 1 or "Content-Encoding" in headers:
+        return False
+    # Content_Type is Content-Type too for some servers, and the last one wins
+    if any("_" in name and name.lower().replace("_", "-") in FRAMING_HEADERS for name in headers):
         return False
     # a header named by Connection is not forwarded, and without its type a body is anything
     named = ",".join(headers.getall("Connection", [])).split(",")
@@ -56,7 +61,7 @@ def json_only(headers: CIMultiDictProxy[str]) -> bool:
 
 def only_reads(body: bytes) -> bool:
     """Whether a request body is one or more GraphQL queries and nothing else."""
-    if len(body) > REPLAY_LIMIT or _too_deep(body):
+    if len(body) > _LARGEST or _too_deep(body):
         return False
     try:
         data = json.loads(
@@ -105,11 +110,11 @@ def _is_query(item: object) -> bool:
     if not isinstance(document, str):
         return False
     tokens = _tokens(document)
-    return tokens is not None and _only_queries(tokens)
+    return tokens is not None and _only_queries(tokens, item.get("operationName"))
 
 
 def _tokens(document: str) -> _Tokens | None:
-    if _AMBIGUOUS.search(document) or _LONE_RETURN.search(document):
+    if _BLOCK in document or _AMBIGUOUS.search(document) or _LONE_RETURN.search(document):
         return None
     out: _Tokens = []
     at = 0
@@ -128,9 +133,13 @@ def _tokens(document: str) -> _Tokens | None:
     return out
 
 
-def _only_queries(tokens: _Tokens) -> bool:
-    """Every top-level definition is `{`, `query` or `fragment`, and at least one asks something."""
+def _only_queries(tokens: _Tokens, wanted: str | None) -> bool:
+    """Every top-level definition is `{`, `query` or `fragment`, and at least one asks something.
+
+    The operation `wanted` has to be one of the queries, or the backend sees one we do not.
+    """
     at, asked = 0, False
+    named: set[str] = set()
 
     def peek() -> str:
         return tokens[at] if at < len(tokens) else ""
@@ -171,7 +180,9 @@ def _only_queries(tokens: _Tokens) -> bool:
         word = peek()
         if word == "query":
             at += 1
-            name()
+            called = peek()
+            if name():
+                named.add(called)
             if (peek() == "(" and not group()) or not directives():
                 return False
         elif word == "fragment":
@@ -186,4 +197,4 @@ def _only_queries(tokens: _Tokens) -> bool:
         if peek() != "{" or not group():
             return False
         asked = asked or word != "fragment"
-    return asked
+    return asked and (not wanted or wanted in named)

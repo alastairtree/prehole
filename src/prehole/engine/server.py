@@ -29,7 +29,15 @@ from .forward import Forwarder
 from .graphql import json_only, only_reads
 from .headers import capture, mask_target, worth_masking
 from .listen import open_sockets, other_owner, remove_run_file, write_run_file
-from .localauth import CHALLENGE, check_headers, cross_site, has_credential, loopback_host_ok
+from .localauth import (
+    CHALLENGE,
+    check_headers,
+    cross_site,
+    cross_site_basic,
+    has_credential,
+    loopback_host_ok,
+    names_this_proxy,
+)
 from .policy import BadPath, PolicyEngine
 from .stats import Stats
 from .websocket import WebsocketRelay, is_websocket, refuse_redirects
@@ -47,7 +55,7 @@ _quiet.propagate = False
 
 
 def _path_of(target: str) -> str:
-    """Path and query of a request target: the client's idea of the authority never matters."""
+    """Path and query of a request target, which may be a whole URL."""
     if absolute := _ABSOLUTE_FORM.match(target):
         target = target[absolute.end() :]
         return target if target.startswith("/") else "/" + target
@@ -401,12 +409,15 @@ class ProxyServer:
             request.headers, containers=containers
         ):
             return refuse(421, "misdirected", "The Host header does not name this machine")
-        if auth.mode == "none" and cross_site(request.headers, self.scheme, self.port):
-            return refuse(403, "cross_site", "A page from another site may not use this proxy")
-
-        # a browser resends stored Basic credentials for any page that asks
-        site = request.headers.get("Sec-Fetch-Site", "").lower()
-        if auth.mode == "basic" and site in ("cross-site", "same-site"):
+        # A tool with prehole as its HTTP proxy asks it for everything. What is meant for another
+        # server must not reach the backend, which would get that server's data and our credentials.
+        if (absolute := _ABSOLUTE_FORM.match(request.raw_path)) and not names_this_proxy(
+            absolute[0], self.port, containers=containers, external=profile.listen.external
+        ):
+            why = "This is prehole, which only passes on requests for its own backend"
+            return refuse(421, "misdirected", why)
+        foreign = {"none": cross_site, "basic": cross_site_basic}.get(auth.mode)
+        if foreign and foreign(request.headers, self.scheme, self.port):
             return refuse(403, "cross_site", "A page from another site may not use this proxy")
 
         message_auth = (

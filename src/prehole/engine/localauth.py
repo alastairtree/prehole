@@ -50,6 +50,17 @@ def accepted_name(name: str, *, containers: bool) -> bool:
     return containers and name in CONTAINER_NAMES
 
 
+def names_this_proxy(origin: str, port: int, *, containers: bool, external: bool) -> bool:
+    """Whether the scheme://host:port of a whole-URL request means the proxy on `port`."""
+    scheme, _, host = origin.lower().partition("://")
+    name = host_name(host)  # empty for one with a user in it
+    given = host.rpartition(":")[2] if not host.endswith("]") and ":" in host else ""
+    asked = int(given) if given.isdigit() else {"http": 80, "https": 443}.get(scheme, 0)
+    if _LOCALHOST_NAME.match(name):
+        return asked in (80, port)  # made up for a tool, such as api.github.localhost
+    return asked == port and bool(name) and (external or accepted_name(name, containers=containers))
+
+
 def loopback_host_ok(headers: CIMultiDictProxy[str], *, containers: bool = False) -> bool:
     """On loopback, a Host that does not name this machine is a DNS rebinding attempt."""
     return accepted_name(host_name(headers.get("Host", "")), containers=containers)
@@ -62,6 +73,19 @@ def cross_site(headers: CIMultiDictProxy[str], scheme: str, port: int) -> bool:
     ours = {f"{scheme}://{headers.get('Host', '')}".lower()}
     ours.update(f"{scheme}://{name}:{port}" for name in LOOPBACK_NAMES)
     return any(origin.lower() not in ours for origin in headers.getall("Origin", []))
+
+
+def cross_site_basic(headers: CIMultiDictProxy[str], scheme: str, port: int) -> bool:
+    """As cross_site, for Basic credentials: a browser resends them for any page that asks.
+
+    Tools that are not browsers may send an Origin too, so it only counts where a browser would not
+    say more: it leaves out Sec-Fetch-Site on plain http to a name that is not this machine's own.
+    """
+    site = headers.get("Sec-Fetch-Site", "").lower()
+    own = accepted_name(host_name(headers.get("Host", "")), containers=False)
+    if site or scheme == "https" or own:
+        return site in ("cross-site", "same-site")
+    return cross_site(headers, scheme, port)
 
 
 def header_name(auth: LocalAuth) -> str | None:

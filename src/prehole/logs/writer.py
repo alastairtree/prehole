@@ -30,6 +30,7 @@ _Job = Callable[[], None]
 _IDLE_CHECK = 60.0  # how often a quiet writer looks for a new day
 _LOCK_TIMEOUT = 30.0
 _LOCK_NAME = re.compile(r"\.(\d{4}-\d{2}-\d{2})\.(?:log|har)\.lock")
+_STALE = 60  # seconds
 _BUSY_TRIES = 6  # Windows will not delete a file someone has open for a moment
 
 
@@ -53,7 +54,16 @@ def clear_logs(home: Home, slug: str) -> Cleared:
             left.append(path.name)
         else:
             removed += 1
+    _sweep(home.log_dir(slug))
     return Cleared(removed, sorted(left))
+
+
+def _sweep(folder: Path) -> None:
+    """Remove what a killed prehole left half written; a file still being written is newer."""
+    with contextlib.suppress(OSError):
+        for path in folder.glob(".*.tmp"):
+            if time.time() - path.stat().st_mtime > _STALE:
+                path.unlink(missing_ok=True)
 
 
 def _delete(path: Path) -> None:
@@ -210,6 +220,7 @@ class TrafficLog:
         for day, path in log_files(self._home, self._slug):
             if (today - day).days >= keep_days:
                 path.unlink(missing_ok=True)
+        _sweep(self._folder)
         for path in self._folder.glob(".*.lock"):
             match = _LOCK_NAME.fullmatch(path.name)
             if match and (today - date.fromisoformat(match[1])).days >= keep_days:

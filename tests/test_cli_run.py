@@ -14,12 +14,15 @@ import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 from typer.testing import CliRunner
 
 from prehole.cli.app import app
+from prehole.cli.execute import _environment
+from prehole.cli.serve import client_env
 from prehole.paths import Home
 from prehole.secrets import Token
 from prehole.store import Store
@@ -347,11 +350,21 @@ def test_login_with_a_pasted_address(backend, home):
 SEEN = "import json, os; print(json.dumps(dict(os.environ)))"
 
 
-def exec_environment(**mine: str) -> dict[str, str]:
+def exec_environment(program: str = sys.executable, **mine: str) -> dict[str, str]:
     clean = {k: v for k, v in os.environ.items() if not k.upper().endswith("_PROXY")}
-    done = cli("exec", "gh", "-q", "--", sys.executable, "-c", SEEN, env={**clean, **mine})
+    done = cli("exec", "gh", "-q", "--", program, "-c", SEEN, env={**clean, **mine})
     assert done.returncode == 0, done.stderr
     return {k.upper() if os.name == "nt" else k: v for k, v in json.loads(done.stdout).items()}
+
+
+def tool_environment(store: Store, **mine: str) -> dict[str, str]:
+    """What `prehole exec gh -- gh` gives the real gh, without needing one."""
+    profile, url = store.load("gh"), f"http://127.0.0.1:{store.load('gh').listen.port}"
+    clean = {k: v for k, v in os.environ.items() if not k.upper().endswith("_PROXY")}
+    with mock.patch.dict(os.environ, {**clean, **mine}, clear=True):
+        client = client_env(store, "gh", profile, url)
+        env = _environment(client, profile, "/usr/bin/gh", url)
+    return {k.upper() if os.name == "nt" else k: v for k, v in env.items()}
 
 
 def test_exec_makes_prehole_the_tools_http_proxy(backend, home):
@@ -360,7 +373,8 @@ def test_exec_makes_prehole_the_tools_http_proxy(backend, home):
         "--port", str(free_port()), input="REAL\n",
     )  # fmt: skip
     assert added.returncode == 0, added.stderr
-    env = exec_environment(
+    env = tool_environment(
+        Store(home),
         NO_PROXY="localhost,.localhost,*.github.localhost:80,corp.example",
         HTTPS_PROXY="http://corp.example:1",
         http_proxy="http://corp.example:2",
@@ -373,8 +387,20 @@ def test_exec_makes_prehole_the_tools_http_proxy(backend, home):
     assert env["HTTPS_PROXY"] == "http://corp.example:1"
     # "localhost" would also cover *.localhost, and send gh past prehole
     assert env["NO_PROXY"] == "corp.example,127.0.0.1,::1"
-    everything = exec_environment(NO_PROXY="*", HTTPS_PROXY="http://corp.example:1")
+    everything = tool_environment(Store(home), NO_PROXY="*", HTTPS_PROXY="http://corp.example:1")
     assert "HTTPS_PROXY" not in everything and everything["NO_PROXY"] == "127.0.0.1,::1"
+    # another program must still reach its own servers, and never gets the person's own token
+    other = exec_environment(GH_TOKEN="my-own", NO_PROXY="corp.example")
+    assert not {"HTTP_PROXY", "http_proxy", "GH_HOST", "GH_TOKEN"} & other.keys()
+    assert other["GITHUB_TOKEN"] == key and "my-own" not in other.values()
+    # a variable that was emptied stays away, whatever the person's shell has
+
+    def empty(profile):
+        profile.client.env["GITHUB_TOKEN"] = ""
+        return profile
+
+    Store(home).update("gh", empty)
+    assert "GITHUB_TOKEN" not in exec_environment(GITHUB_TOKEN="my-own")
     # none of it is for a person's own shell
     shell = cli("env", "gh", "--shell", "bash").stdout
     assert "GH_ENTERPRISE_TOKEN" in shell

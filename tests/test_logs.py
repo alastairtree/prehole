@@ -469,6 +469,18 @@ async def test_clearing_keeps_its_place_among_the_writes(tmp_path):
     assert [e["_target"] for e in reader.har_entries(home, "p")] == ["/after"]
 
 
+def test_clearing_takes_what_a_killed_prehole_left(tmp_path):
+    home = Home(tmp_path)
+    folder = home.log_dir("p")
+    folder.mkdir(parents=True)
+    old, new = folder / ".abc.tmp", folder / ".def.tmp"
+    old.write_text("a body")
+    new.write_text("being written now")
+    os.utime(old, (1, 1))
+    clear_logs(home, "p")
+    assert not old.exists() and new.exists()
+
+
 def test_clearing_waits_for_whoever_is_writing(tmp_path, monkeypatch):
     home = Home(tmp_path)
     folder = _filled(home)

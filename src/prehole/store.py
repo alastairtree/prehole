@@ -37,7 +37,7 @@ from prehole.profile import (
     Profile,
     slugify,
 )
-from prehole.recipes import RECIPES
+from prehole.recipes import RECIPES, client_templates
 from prehole.secrets import Secrets
 
 SHARE_PREFIX = "prehole:"
@@ -58,6 +58,11 @@ _PLAIN_ENV_RE = re.compile(
 )
 _STEERING_ENV_RE = re.compile(r"INDEX|PROXY|REGISTRY|CONFIG")
 _LOCAL_VALUE_RE = re.compile(r"\{(url|host|port|user|password|key)\}")
+# An address must be this proxy's from its first character: "https://evil.example/{port}" is not
+_HERE_RE = re.compile(
+    r"(?:\{url\}|(?:https?://(?:\{user\}:\{password\}@)?)?\{host\}(?::\{port\})?)(?:[/?#].*)?\Z"
+)
+_ADDRESS_NAME_RE = re.compile(r"URL|URI|HOST|ENDPOINT|BASE", re.IGNORECASE)
 _REGEX_RULE_RE = re.compile(r"\s*(?:[A-Za-z]+(?:\s*,\s*[A-Za-z]+)*\s+)?re:")
 _CREDENTIAL_HEADER_RE = re.compile(r"authorization|cookie|key|token|secret", re.IGNORECASE)
 
@@ -138,8 +143,8 @@ def import_warnings(profile: Profile) -> list[str]:
             warnings.append(
                 f"It sends your environment variable {name} to {backend.hostname} on each request."
             )
-    if profile.client.env or profile.client.exec_env:
-        names = ", ".join(sorted({*profile.client.env, *profile.client.exec_env}))
+    if any(templates := client_templates(profile)):
+        names = ", ".join(sorted({*templates[0], *templates[1]}))
         warnings.append(f"It sets these environment variables for your tools: {names}.")
     for name, reason in sorted(profile.dropped_env.items()):
         shown = _CONTROL_RE.sub(" ", name)
@@ -159,6 +164,10 @@ def _env_refusal(name: str, value: str) -> str:
         return "its value does not point at this proxy or its local credentials"
     if any(c.isspace() or c in "`$" for c in value) or _CONTROL_RE.search(value):
         return "its value has spaces or shell characters"
+    rest = _LOCAL_VALUE_RE.sub("", value)
+    address = _ADDRESS_NAME_RE.search(name) or "//" in rest or "." in rest or "@" in rest
+    if address and not _HERE_RE.match(value):
+        return "it could point your tools at another server"
     return ""
 
 

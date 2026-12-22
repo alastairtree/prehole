@@ -125,17 +125,26 @@ async def _run(command: list[str], env: dict[str, str]) -> int:
     return code if code >= 0 else 128 - code
 
 
-def _environment(client: ClientVars, url: str) -> dict[str, str]:
+def _environment(client: ClientVars, profile: Profile, program: str, url: str) -> dict[str, str]:
     """This process's environment with the proxy's variables, for one command."""
-    env = {**os.environ, **client.shell}
-    through = client.exec_only.get("HTTP_PROXY") == url  # prehole is the command's HTTP proxy
+    from prehole.recipes import kept_from
+
+    skipped, away = kept_from(profile, program)
+    exec_only = {name: value for name, value in client.exec_only.items() if name not in skipped}
+    env = dict(os.environ)
+    for name in away:
+        env.pop(name, None)
+    env |= client.shell
+    through = exec_only.get("HTTP_PROXY") == url  # prehole is the command's HTTP proxy
+    if through and url.startswith("https:") and profile.listen.cert == "auto":
+        complain(f"{program} may not trust this proxy's certificate: turn off its https setting")
     if through:
         # curl reads only the lower case one, so a person's own must not stay
         _drop(env, "http_proxy")
         env["HTTP_PROXY"] = url
         if os.name != "nt":
             env["http_proxy"] = url
-    env.update({n: v for n, v in client.exec_only.items() if not (through and n == "HTTP_PROXY")})
+    env.update({n: v for n, v in exec_only.items() if not (through and n == "HTTP_PROXY")})
 
     # a corporate proxy must not be asked to reach this machine
     names = ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
@@ -177,7 +186,9 @@ async def _exec(store: Store, slug: str, command: list[str], show: bool, quiet: 
     await _sign_in_first(store, slug, profile)
     if live := running(store.home, slug):
         pid, url = live
-        code = await _run(command, _environment(client_env(store, slug, profile, url), url))
+        code = await _run(
+            command, _environment(client_env(store, slug, profile, url), profile, command[0], url)
+        )
         if not quiet:
             note(
                 f"prehole: used the proxy already running (pid {pid}); "
@@ -208,7 +219,7 @@ async def _exec(store: Store, slug: str, command: list[str], show: bool, quiet: 
         if proxy is None or proxy.state is not ProxyState.RUNNING:
             raise CliError(f"{slug} did not start: {proxy.error if proxy else 'see prehole ls'}")
         variables = client_env(store, slug, proxy.profile, proxy.url)
-        code = await _run(command, _environment(variables, proxy.url))
+        code = await _run(command, _environment(variables, proxy.profile, command[0], proxy.url))
     finally:
         await supervisor.close()
     if not quiet:

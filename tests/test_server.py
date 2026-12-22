@@ -135,9 +135,16 @@ async def test_bad_paths_are_refused(start_proxy, backend, target):
 async def test_an_absolute_target_cannot_change_the_backend(start_proxy, backend):
     proxy = await start_proxy(local_auth=NONE)
     port = proxy.server.port
-    answer = await raw(port, request_line("GET", "http://evil.example/a?b=1", port))
-    assert status_of(answer) == 200
-    assert backend.seen[-1]["target"] == "/a?b=1"
+    # meant for someone else: the backend must get neither what it says nor our credentials
+    others = ("evil.example", "localhost:9", "127.0.0.1", "app.localhost:9", f"x@localhost:{port}")
+    for other in others:
+        answer = await raw(port, request_line("GET", f"http://{other}/a", port))
+        assert status_of(answer) == 421, other
+    assert not backend.seen
+    for ours in (f"127.0.0.1:{port}", f"localhost:{port}", "api.github.localhost"):
+        answer = await raw(port, request_line("GET", f"http://{ours}/a?b=1", port))
+        assert status_of(answer) == 200, ours
+        assert backend.seen[-1]["target"] == "/a?b=1"
     assert echoed(backend.seen[-1], "Host") == [backend.url.removeprefix("http://")]
     await raw(port, request_line("GET", "//evil.example/a", port))
     assert backend.seen[-1]["target"] == "//evil.example/a"

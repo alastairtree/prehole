@@ -189,6 +189,12 @@ async def test_other_sites_in_each_mode(start_proxy, client, mode):
     if mode == "basic":
         async with client.get(proxy.url, headers={**headers, "Origin": "http://x"}) as response:
             assert response.status == 200
+        # on plain http to another name a browser says no more than this
+        here = f"host.docker.internal:{proxy.server.port}"
+        for origin, status in (("http://x", 403), (f"http://{here}", 200)):
+            sent = {**headers, "Host": here, "Origin": origin}
+            async with client.get(proxy.url, headers=sent) as response:
+                assert response.status == status
 
 
 async def test_header_bytes_that_are_not_utf8_pass_unchanged(start_proxy, raw_backend):

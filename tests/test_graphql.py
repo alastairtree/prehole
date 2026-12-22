@@ -9,8 +9,7 @@ import random
 import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
 
-from prehole.engine.body import REPLAY_LIMIT
-from prehole.engine.graphql import json_only, only_reads
+from prehole.engine.graphql import _LARGEST, json_only, only_reads
 from prehole.engine.policy import PolicyEngine, Rule
 from prehole.profile import Policy
 
@@ -25,12 +24,17 @@ READS = [
     "fragment F on T @d { a } query { ...F }",
     '{ a(s: "mutation { x }", t: "\\" } mutation {") }',
     "# mutation { x }\n{ a }\r\n# mutation",
-    '{ a(s: """\n } mutation { x } "quoted" \\""" still inside """) }',
     'query { a(s: "é 漢字 \\u00e9") } # é',
     "{ a { ... on T { b } } }",
     '{ a(e: "") }',
 ]
 WRITES = [
+    # block strings, even harmless ones: servers do not agree on where these end
+    '{ a(s: """text""") }',
+    'query Q{a(x:["""\\"""""" """])} mutation M{evil} #"""])}',
+    'query Q{a(x:[""""\\"""])} mutation M{evil} #"""])}',
+    'query Q{a(x:["""k"])} mutation M{evil} #"""])}',
+    '# """\n{ a }',
     "",
     "   # nothing\n",
     "mutation { a }",
@@ -118,7 +122,7 @@ def test_anything_else_does_not(document):
         b'{"query": "{a(s: \\"\xff\\")}"}',
         b'{"query": "{a}"} {"query": "mutation{b}"}',
         b'{"query": "{a}", "variables": {"a": ' + b"[" * 100_000 + b"]" * 100_000 + b"}}",
-        body("{ a }" + " " * REPLAY_LIMIT),
+        body("{ a }" + " " * _LARGEST),
     ],
 )
 def test_bodies_that_are_not_plainly_a_query(sent):
@@ -133,6 +137,13 @@ def test_the_depth_allowed_is_the_same_on_every_python():
 
     assert only_reads(nested(100)) and not only_reads(nested(101))
     assert only_reads(nested(100, b'"\\"' + b"[{" * 500 + b'"'))  # brackets in a string are text
+
+
+def test_the_operation_asked_for_is_one_of_the_queries():
+    both = "query A { a } query B { b }"
+    assert only_reads(body(both, operationName="B")) and only_reads(body("{ a }", operationName=""))
+    assert not only_reads(body(both, operationName="C"))
+    assert not only_reads(body("fragment C on T { a } { a }", operationName="C"))
 
 
 def test_a_batch_of_queries():
@@ -157,6 +168,21 @@ def test_a_batch_of_queries():
 )
 def test_headers(headers, ok):
     assert json_only(CIMultiDictProxy(CIMultiDict(headers))) is ok
+
+
+@pytest.mark.parametrize("name", ["Content_Type", "content_encoding", "Transfer_Encoding"])
+def test_a_header_some_servers_take_for_another(name):
+    # WSGI knows both spellings by one name, and some servers let the last one win
+    sent = CIMultiDict({"Content-Type": "application/json", name: "x", "X_Mine": "fine"})
+    assert not json_only(CIMultiDictProxy(sent))
+    del sent[name]
+    assert json_only(CIMultiDictProxy(sent))
+
+
+def test_graphql_is_a_kind_of_rule_and_not_a_method():
+    for more in ({}, {"read_only": True, "read_only_allow": ["GRAPHQL /graphql"]}):
+        decision = PolicyEngine(Policy(**more)).decide("GRAPHQL", "/graphql", {})
+        assert not decision.allowed and not decision.graphql
 
 
 def test_fuzz_never_passes_a_mutation_and_never_fails():
@@ -252,7 +278,7 @@ async def test_the_exact_bytes_of_a_query_reach_the_backend(start_proxy, client,
 async def test_writes_never_reach_the_backend(start_proxy, client, backend):
     proxy = await start_proxy(local_auth={"mode": "none"}, policy=ON)
     query = body("{ a }")
-    long = body("{ a }" + " " * REPLAY_LIMIT)
+    long = body("{ a }" + " " * _LARGEST)
 
     async def endless():
         for start in range(0, len(long), 65536):

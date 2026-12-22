@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -32,7 +33,8 @@ class Recipe:
     tool: str = ""  # what the variables are for, such as "gh CLI"; empty when there is none
     # variables for that tool, as in profile.client: they apply to every profile made from this
     env: Mapping[str, str] = field(default_factory=dict)
-    exec_env: Mapping[str, str] = field(default_factory=dict)  # for `prehole exec` only
+    # only for `prehole exec` with the tool itself (the first word of exec_example)
+    exec_env: Mapping[str, str] = field(default_factory=dict)
     example: str = ""  # a command for a shell where `env` is set; $NAME is a variable
     exec_example: tuple[str, ...] = ()  # the words after `prehole exec NAME --`
     make: Callable[[str, str], dict] | None = None  # (url, header) -> extra Profile fields
@@ -270,6 +272,25 @@ def suggest(url: str) -> str:
     if host in known:
         return known[host]
     return "prefect" if "prefect" in host else "custom"
+
+
+def kept_from(profile: Profile, program: str) -> tuple[set[str], set[str]]:
+    """For `prehole exec`: exec variables not to set for this program, and ones to take away.
+
+    What a recipe's own tool needs, such as HTTP_PROXY, would break other programs. A credential
+    of the person's own must not take the place of a local one that is not set.
+    """
+    mine = {**profile.client.env, **profile.client.exec_env}
+    away = {name for name, value in mine.items() if not value}
+    recipe = RECIPES.get(profile.recipe)
+    if recipe is None or not recipe.exec_env:
+        return set(), away
+    word = re.split(r"[/\\]", program)[-1].lower()
+    if word.removesuffix(".exe") == recipe.exec_example[0]:
+        return set(), away
+    skipped = {name for name in recipe.exec_env if name not in profile.client.exec_env}
+    secret = {n for n in skipped if re.search(r"\{(key|password)\}", recipe.exec_env[n])}
+    return skipped, away | (secret - mine.keys())
 
 
 def missing_reads(profile: Profile) -> list[str]:

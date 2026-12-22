@@ -21,6 +21,10 @@ GRAPHQL = "GRAPHQL"
 OVERRIDE_HEADERS = frozenset({"x-http-method-override", "x-method-override", "x-http-method"})
 # some frameworks route by these instead of the path that was checked
 PATH_HEADERS = frozenset({"x-original-url", "x-rewrite-url"})
+# what says how to read a body
+FRAMING_HEADERS = frozenset(
+    {"content-type", "content-encoding", "content-length", "transfer-encoding", "connection"}
+)
 MAX_PATTERN = 1000
 
 _PARAMS_RE = re.compile(r";[^/]*")
@@ -245,7 +249,7 @@ class PolicyEngine:
         once, twice = _decode(raw_path)
         path = _matching_form(once)
         method = method.upper()
-        if method in ("CONNECT", "TRACE"):
+        if method in ("CONNECT", "TRACE", GRAPHQL):  # GRAPHQL is a kind of rule, not a method
             return Decision(False, f"{method} is not allowed through prehole")
         if self._read_only or self._allow or self._deny or self._read_only_allow:
             for name, value in headers.items():
