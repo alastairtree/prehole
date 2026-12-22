@@ -11,6 +11,8 @@ is a card. ++enter++ digs deeper: into one proxy, one request, then its bytes. +
 up. The top right corner says how deep you are: click it, or press ++w++, for a map of the levels. A click on a name
 in the top left climbs there.
 
+![A map of the levels](../assets/shots/where.png)
+
 Press ++question++ anywhere for the keys that work there, or ++ctrl+p++ to find any action by name.
 
 ## The surface
@@ -18,8 +20,12 @@ Press ++question++ anywhere for the keys that work there, or ++ctrl+p++ to find 
 ![Four proxies](../assets/shots/surface.png)
 
 Each card reads from left to right as the request travels: your tool's local port, the hole, the
-real backend. Dots are live requests, coloured by method. When every proxy is shut, a board covers the hole. Below that are the last minutes, counts
+real backend. Dots are live requests, coloured by method. Below that are the last minutes, counts
 per method, refusals, and the state of the sign-in.
+
+When every proxy is shut, a board covers the hole:
+
+![Every proxy is shut](../assets/shots/shut.png)
 
 | Key | |
 | --- | --- |

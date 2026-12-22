@@ -268,3 +268,17 @@ async def test_an_older_profile_is_offered_what_its_recipe_lets_by_now(store):
         await until(pilot, lambda: store.load(slug).policy.read_only_allow == ["GRAPHQL /graphql"])
         await until(pilot, lambda: not app.screen.query_one("#missing").display)
         assert app.screen.query_one("#read_only_allow", TextArea).text == "GRAPHQL /graphql"
+
+
+async def test_a_long_value_is_not_hidden_by_a_scroll_bar(store):
+    slug = store.create(Profile(name="Far", url="https://platform.example.org/" + "x" * 90))
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await dug(app, pilot, slug, "settings")
+        await until(pilot, lambda: len(app.screen.query(Input)) > 5)
+        fields = [f for f in app.screen.query(Input) if f.value.startswith("https://platform")]
+        assert fields and fields[0].styles.scrollbar_size_horizontal == 0
+        y = fields[0].region.y
+        assert "platform.example.org" in "".join(
+            s.text for s in app.screen._compositor.render_strips()[y]
+        )

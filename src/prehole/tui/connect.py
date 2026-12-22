@@ -137,7 +137,7 @@ class ConnectTab(VerticalScroll, can_focus=True):
         Binding("v", "reveal", "show or hide the password"),
         Binding("g", "new_credentials", "new local credentials"),
     ]
-    KEYS: ClassVar[Keys] = [
+    TOOL_KEYS: ClassVar[Keys] = [
         ("c", "copy"),
         ("r", "command"),
         ("t", "view"),
@@ -145,11 +145,13 @@ class ConnectTab(VerticalScroll, can_focus=True):
         ("v", "reveal"),
         ("escape", "up"),
     ]
+    PLAIN_KEYS: ClassVar[Keys] = [key for key in TOOL_KEYS if key[0] != "t"]
 
     def __init__(self, slug: str) -> None:
         super().__init__()
         self.slug = slug
         self.revealed = False
+        self.KEYS: Keys = self.PLAIN_KEYS
         self.curl = False  # show plain curl although there is a tool
 
     @property
@@ -185,6 +187,7 @@ class ConnectTab(VerticalScroll, can_focus=True):
         if proxy is None or not self.query("#to-settings"):
             return
         recipe = recipe_with_tool(proxy)
+        self.KEYS = self.TOOL_KEYS if recipe else self.PLAIN_KEYS
         curl = self.curl or recipe is None
         kind = prefs.shell_of(self.prehole.store.home)
         self.query_one("#view-chooser").display = recipe is not None

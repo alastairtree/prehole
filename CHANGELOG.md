@@ -18,6 +18,7 @@ Now on PyPI: `uv tool install prehole`.
 - Guides for [Windows, WSL and dev containers](https://alastairtree.github.io/prehole/guides/wsl-and-containers/) and for
   [GitHub, OpenAI and Anthropic](https://alastairtree.github.io/prehole/guides/tools/).
 - `prehole env --host` and `--shell docker`, for tools on the other side of WSL or in a container.
+- A long backend address in *settings* is no longer hidden by a scroll bar.
 - Field notes are now the prehole exploration guide.
 - Variables from a recipe are no longer copied into the profile, so they keep up with prehole.
 

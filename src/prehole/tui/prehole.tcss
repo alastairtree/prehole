@@ -10,6 +10,11 @@ ModalScreen { background: $background 70%; }
     scrollbar-size-horizontal: 1;
 }
 
+/* a one-line field has no room for a bar: it would cover the text */
+Input {
+    scrollbar-size-horizontal: 0;
+}
+
 /* the header and the key bar stand a little above the ground */
 DepthBar, KeyBar { background: $bar; }
 DepthScreen.roomy DepthBar { margin-bottom: 1; }

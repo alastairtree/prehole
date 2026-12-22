@@ -212,7 +212,7 @@ async def shots(app, pilot, session, camera: Camera, out: Path) -> None:
     await asyncio.sleep(0.4)
     camera.shoot(out / "request.png")
     await pilot.press("escape")
-    for key, name in (("2", "connect"), ("3", "signin"), ("4", "rules"), ("5", "settings")):
+    for key, name in (("3", "signin"), ("4", "rules"), ("5", "settings")):
         await pilot.press(key)
         await asyncio.sleep(0.4)
         if name == "rules":
@@ -222,6 +222,28 @@ async def shots(app, pilot, session, camera: Camera, out: Path) -> None:
         if name == "rules":
             await pilot.press("escape")
         await asyncio.sleep(0.1)
+    await pilot.press("1", "enter")
+    await asyncio.sleep(0.4)
+    await pilot.press("w")
+    await asyncio.sleep(0.4)
+    camera.shoot(out / "where.png")
+    await pilot.press("escape", "escape", "escape")
+    await asyncio.sleep(0.5)
+    app.dig("github", "connect")
+    await asyncio.sleep(0.6)
+    camera.shoot(out / "connect.png")
+    await pilot.press("escape")
+    for slug in SHOWN:
+        app.store.update(slug, shut)
+    await app.supervisor.refresh()
+    disguise(app, camera.port)
+    await asyncio.sleep(2)
+    camera.shoot(out / "shut.png")
+
+
+def shut(profile: Profile) -> Profile:
+    profile.enabled = False
+    return profile
 
 
 async def demo(app, pilot, session, camera: Camera, folder: Path) -> None:
