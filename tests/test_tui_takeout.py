@@ -14,6 +14,7 @@ from pathlib import Path
 import aiohttp
 import pytest
 from aiohttp import web
+from large import same
 from textual.widgets import Input, Static
 
 from prehole.clipboard import SystemClipboard
@@ -270,7 +271,7 @@ async def test_a_body_that_was_cut_says_so_everywhere(store, person):
         line = " ".join(lines[-2:])
         assert "only the first 8.4 MB were kept" in line and "s saves it" in line
         await pilot.press("c")
-        assert app.clipboard == LARGE[:MOST].decode()
+        assert same(app.clipboard, LARGE[:MOST].decode())
         assert "only the first 8.4 MB were kept" in said(app)[-1]
         assert said(app)[-1].startswith("response body handed to the terminal")
         assert said(app)[-1].endswith("s saves it")
@@ -278,7 +279,7 @@ async def test_a_body_that_was_cut_says_so_everywhere(store, person):
         await saving(app, pilot)
         await pilot.press("enter")
         await until(pilot, lambda: isinstance(app.screen, Request))
-        assert (person / "Downloads" / "large.txt").read_bytes() == LARGE[:MOST]
+        assert same((person / "Downloads" / "large.txt").read_bytes(), LARGE[:MOST])
         assert "only the first" in said(app)[-1]
 
 
@@ -290,7 +291,7 @@ async def test_a_read_is_sent_again_to_save_all_of_it(store, person, backend):
         dialog.query_one("#again").focus()
         await pilot.press("enter")
         await until(pilot, lambda: isinstance(app.screen, Request))
-        assert (person / "Downloads" / "large.txt").read_bytes() == LARGE
+        assert same((person / "Downloads" / "large.txt").read_bytes(), LARGE)
         assert backend.seen == ["GET", "GET"]
         assert "only the first" not in said(app)[-1]
         assert names_in(person / "Downloads") == ["large.txt"]
@@ -400,10 +401,10 @@ async def test_the_system_clipboard_takes_it(store, tmp_path):
     async with app.run_test() as pilot:
         app.system_clipboard = clipboard(tmp_path, 'cat > "$OUT/got"')
         app.copy("x" * 500_000, "response body")
-        assert app.clipboard == "x" * 500_000  # at once
+        assert same(app.clipboard, "x" * 500_000)  # at once
         await until(pilot, lambda: bool(said(app)))
         assert said(app) == ["response body copied"]
-        assert (tmp_path / "got").read_text() == "x" * 500_000
+        assert same((tmp_path / "got").read_text(), "x" * 500_000)
 
 
 @UNIX

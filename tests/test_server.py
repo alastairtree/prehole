@@ -14,6 +14,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from conftest import echoed
+from large import same
 
 from prehole.auth.base import NoAuth, SignInRequired
 from prehole.auth.oauth import ProviderUnavailable
@@ -413,11 +414,13 @@ async def test_large_bodies_are_streamed_both_ways(start_proxy, client, backend)
     proxy = await start_proxy(local_auth=NONE, logging={"bodies": True, "max_mb": 1})
     payload = os.urandom(3 * 1024 * 1024)
     async with client.post(proxy.url + "/m", data=payload) as response:
-        assert await response.read() == payload
+        assert same(await response.read(), payload)
     exchange = (await proxy.done())[0]
     assert exchange.request_body.size == len(payload)
-    assert exchange.response_body.for_log().data == payload[: 1024 * 1024 // 4]  # what the logs get
-    assert exchange.response_body.data == payload  # what the history keeps
+    assert same(
+        exchange.response_body.for_log().data, payload[: 1024 * 1024 // 4]
+    )  # what the logs get
+    assert same(exchange.response_body.data, payload)  # what the history keeps
     assert not exchange.response_body.truncated
 
 

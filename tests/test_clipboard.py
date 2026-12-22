@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
+from large import same
 
 from prehole.clipboard import SystemClipboard, Tool, tools
 
@@ -145,7 +146,7 @@ def test_the_real_clipboard_gives_back_what_it_was_given():
     # one test, as there is one clipboard for all that run at the same time
     for text in ("a", "é😀 “quoted”\nsecond line\n", "x" * 3_000_000):
         assert SystemClipboard().put(text)
-        assert read_clipboard().replace("\r\n", "\n") == text
+        assert same(read_clipboard().replace("\r\n", "\n"), text)
 
 
 def read_clipboard() -> str:

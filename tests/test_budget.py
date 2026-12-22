@@ -9,6 +9,7 @@ import os
 
 import pytest
 from aiohttp import web
+from large import same
 
 from prehole.engine.budget import HEAD, MOST, SHARED, Budget
 from prehole.engine.events import Body, Exchange
@@ -175,9 +176,9 @@ async def test_the_har_holds_what_it_always_did(start_proxy, client, backend, ma
     backend.routes["/large"] = large
     proxy = await start_proxy(local_auth=NONE, logging={"bodies": True, "max_mb": max_mb})
     async with client.get(proxy.url + "/large") as response:
-        assert await response.read() == payload
+        assert same(await response.read(), payload)
     exchange = (await proxy.done())[0]
-    assert exchange.response_body.data == payload
+    assert same(exchange.response_body.data, payload)
     assert len(exchange.response_body.for_log().data) == int(max_mb * MB / 4)
     assert exchange.response_body.for_log().truncated
 
