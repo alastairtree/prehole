@@ -141,9 +141,14 @@ def test_a_program_that_stays_behind_holding_the_pipes_is_not_waited_for(program
     "CI" not in os.environ or sys.platform not in ("win32", "darwin"),
     reason="only where nobody's clipboard is overwritten, and the system always has one",
 )
-@pytest.mark.parametrize("text", ["a", "é😀 “quoted”\nsecond line\n", "x" * 3_000_000])
-def test_the_real_clipboard_gives_back_what_it_was_given(text):
-    assert SystemClipboard().put(text)
+def test_the_real_clipboard_gives_back_what_it_was_given():
+    # one test, as there is one clipboard for all that run at the same time
+    for text in ("a", "é😀 “quoted”\nsecond line\n", "x" * 3_000_000):
+        assert SystemClipboard().put(text)
+        assert read_clipboard().replace("\r\n", "\n") == text
+
+
+def read_clipboard() -> str:
     if sys.platform == "darwin":
         read, encoding = ["pbpaste"], "utf-8"
     else:
@@ -156,5 +161,4 @@ def test_the_real_clipboard_gives_back_what_it_was_given(text):
         read, encoding = ["powershell", "-NoProfile", "-STA", "-Command", script], "ascii"
     env = {**os.environ, "LC_CTYPE": "UTF-8", "LC_ALL": ""}
     back = subprocess.run(read, capture_output=True, env=env, check=True, timeout=60).stdout
-    got = back.decode(encoding) if encoding == "utf-8" else base64.b64decode(back).decode()
-    assert got.replace("\r\n", "\n") == text
+    return back.decode(encoding) if encoding == "utf-8" else base64.b64decode(back).decode()
