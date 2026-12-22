@@ -291,15 +291,17 @@ class PreholeApp(App[None]):
         if self._climbing or level not in self.screen_stack:
             return
         self._climbing = True
+        stack = self.screen_stack
+        leaving = stack[stack.index(level) + 1 :]
         # a worker: the fields that save need the app's messages to keep moving
-        self.run_worker(self._climb_to(level), group="climb", exit_on_error=False)
+        self.run_worker(self._climb_to(leaving), group="climb", exit_on_error=False)
 
-    async def _climb_to(self, level: Screen) -> None:
+    async def _climb_to(self, leaving: list[Screen]) -> None:
         from prehole.tui.dialogs import Confirm
 
         try:
-            while level in self.screen_stack and self.screen is not level:
-                top = self.screen
+            # only what was open at the time: anything newer was opened by someone on arriving
+            while (top := self.screen) in leaving:
                 if isinstance(top, DepthScreen):
                     focused = top.focused
                     try:

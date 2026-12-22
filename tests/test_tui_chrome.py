@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import sys
 import time
@@ -158,6 +159,24 @@ async def test_climbing_asks_before_losing_what_cannot_be_saved(store):
         await say_yes(pilot, app)
         await until(pilot, lambda: isinstance(app.screen, Surface))
         assert store.load("alpha").url == BACKEND
+
+
+@pytest.mark.parametrize("opens", ["new_proxy", "action_guide"])
+async def test_climbing_leaves_alone_what_is_opened_on_arrival(store, opens):
+    add(store, "Alpha")
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        await dug(pilot, app, "alpha")
+        surface = app.screen_stack[0]
+        app.climb_to(surface)
+        while app.screen is not surface:
+            await asyncio.sleep(0)
+        getattr(app, opens)()  # as n or ? pressed at once
+        opened = app.screen
+        await until(pilot, lambda: not app._climbing)
+        await pilot.pause()
+        assert app.screen is opened and opened is not surface
 
 
 # -- where am i -------------------------------------------------------------------------------
