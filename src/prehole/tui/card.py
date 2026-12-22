@@ -184,7 +184,8 @@ def toggle_open(app: PreholeApp, slug: str) -> None:
         await app.supervisor.enable(slug)
         proxy = app.supervisor.proxies.get(slug)
         if proxy and proxy.state is ProxyState.ERROR:
-            said = clean(f"{proxy.profile.name}: {proxy.error}")
+            fix = " · press e to change it" if "port" in proxy.error else ""
+            said = clean(f"{proxy.profile.name}: {proxy.error}{fix}")
             app.notify(said, severity="error", markup=False)
 
     _run(app, work)
@@ -392,9 +393,13 @@ class ProxyCard(Card):
             sign_in = [("l", "sign in")]
         elif proxy and missing_secrets(proxy.profile, proxy.secrets):
             sign_in = [("l", "add key")]
+        if proxy and proxy.state is ProxyState.ERROR and "port" in proxy.error:
+            door = ("e", "change port")  # space would only say the same again
+        else:
+            door = ("space", "shut" if self.is_open else "open")
         return [
             ("enter", "dig in"),
-            ("space", "shut" if self.is_open else "open"),
+            door,
             *sign_in,
             ("c", "connect"),
             ("r", "read-only"),

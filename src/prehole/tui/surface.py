@@ -46,6 +46,20 @@ ALL_SHUT = Text.assemble(
     (" opens one", style.MUTED),
 )
 
+# nothing to open with space: every proxy is shut because its port is taken, or broke otherwise
+PORT_TAKEN = Text.assemble(
+    ("all shut", style.ROSE),
+    "\n",
+    ("e", f"bold {style.AMBER}"),
+    (" changes a taken port", style.MUTED),
+)
+ALL_FAILED = Text.assemble(
+    ("all shut", style.ROSE),
+    "\n",
+    ("space", f"bold {style.AMBER}"),
+    (" tries again", style.MUTED),
+)
+
 PITCH = (
     "Prehole opens a local door to an API, does the hard sign-in for you,\n"
     "and shows every request that goes through."
@@ -105,7 +119,7 @@ class Surface(DepthScreen):
         self._broken: dict[str, BrokenCard] = {}
         self._tip = random.randrange(len(TIPS))  # noqa: S311
         self._empty: bool | None = None
-        self._shut = False
+        self._shut: Text | None = None  # the tip, while nothing is open
 
     @property
     def crumb(self) -> str:
@@ -195,19 +209,27 @@ class Surface(DepthScreen):
             else:
                 self._broken[slug].set_broken(entry)
         self._totals()
-        self._all_shut(
-            bool(proxies) and not any(p.state is ProxyState.RUNNING for p in proxies.values())
-        )
+        self._all_shut()
         if self.focused is None:
             self.call_after_refresh(self._ensure_focus)
         self.refresh_keys()
 
-    def _all_shut(self, shut: bool) -> None:
+    def _all_shut(self) -> None:
         """With nothing open nothing can go down, and the hole shows it."""
+        proxies = list(self.prehole.supervisor.proxies.values())
+        shut = bool(proxies) and not any(p.state is ProxyState.RUNNING for p in proxies)
         self.query_one("#hole", Hole).set_closed(shut)
-        if shut != self._shut:
-            self._shut = shut
-            self.query_one("#tip", Static).update(ALL_SHUT if shut else TIPS[self._tip])
+        tip = None
+        if shut:
+            if any(p.state is ProxyState.STOPPED for p in proxies):
+                tip = ALL_SHUT
+            elif any("port" in p.error for p in proxies):
+                tip = PORT_TAKEN
+            else:
+                tip = ALL_FAILED
+        if tip is not self._shut:
+            self._shut = tip
+            self.query_one("#tip", Static).update(tip or TIPS[self._tip])
 
     def _show_first(self, empty: bool) -> None:
         self._empty = empty
@@ -291,7 +313,7 @@ class Surface(DepthScreen):
 
     def _next_tip(self) -> None:
         self._tip = (self._tip + 1) % len(TIPS)
-        if not self._shut:
+        if self._shut is None:
             self.query_one("#tip", Static).update(TIPS[self._tip])
 
     def _drip(self) -> None:

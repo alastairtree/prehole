@@ -236,5 +236,10 @@ class DepthScreen(Screen[None]):
             bar.tick += 1
 
     def action_climb(self) -> None:
-        if len(self.app.screen_stack) > 2:  # the blank default screen, then the surface
+        stack = self.app.screen_stack
+        if len(stack) <= 2:  # the blank default screen, then the surface
+            return
+        if self.query("TabPane") or hasattr(self, "save_pending"):
+            self.prehole.climb_to(stack[-2])  # which asks first, if something would be lost
+        else:
             self.app.pop_screen()

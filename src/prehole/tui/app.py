@@ -6,14 +6,16 @@ import asyncio
 import gc
 import inspect
 import os
+import subprocess
 import sys
+import threading
 from collections.abc import Callable, Sequence
-from functools import partial
 from importlib import import_module
 from typing import ClassVar
 
 from textual import timer as textual_timer
 from textual.app import App
+from textual.await_complete import AwaitComplete
 from textual.filter import LineFilter
 from textual.message_pump import MessagePump
 from textual.screen import Screen
@@ -69,19 +71,33 @@ if sys.platform == "win32":
 
 
 # these take the terminal over, and wait for the person there
-_TEXT_BROWSERS = {"elinks", "links", "links2", "lynx", "w3m", "www-browser"}
+_TEXT_BROWSERS = ("elinks", "links", "links2", "lynx", "w3m", "www-browser")
+# run apart from us: whatever the browser prints must not land on the screen, on any system
+_OPENER = """
+import os, sys, webbrowser
+browser = webbrowser.get()
+if os.path.basename(getattr(browser, "name", "") or "") in sys.argv[1:]:
+    sys.exit(1)
+sys.exit(not browser.open(sys.stdin.read()))
+"""
 
 
-def _browse(url: str) -> None:
-    """Open a page, unless the only browser there is would take over the terminal."""
-    import webbrowser
-
+def browse(url: str, wait: float = 5) -> bool:
+    """Open a page in a browser that leaves the terminal alone; False if there is none. Blocks."""
     try:
-        browser = webbrowser.get()
-    except webbrowser.Error:
-        return
-    if os.path.basename(getattr(browser, "name", "") or "") not in _TEXT_BROWSERS:  # noqa: PTH119
-        browser.open(url)
+        opener = subprocess.Popen(  # noqa: S603
+            [sys.executable, "-I", "-c", _OPENER, *_TEXT_BROWSERS],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        opener.communicate(url.encode(), timeout=wait)
+    except subprocess.TimeoutExpired:  # a browser that stays until it is closed
+        threading.Thread(target=opener.wait, daemon=True).start()
+        return True
+    except OSError:
+        return False
+    return opener.returncode == 0
 
 
 async def _handled(node: MessagePump) -> None:
@@ -214,15 +230,15 @@ class PreholeApp(App[None]):
         return None
 
     async def _unsaved(self, screen: Screen) -> str | None:
-        """Ask a screen's tabs to save; what one of them could not, if anything."""
-        for pane in screen.query("TabPane"):
-            for tab in pane.children:
-                if save := getattr(tab, "save_pending", None):
-                    problem = save()
-                    if inspect.isawaitable(problem):
-                        problem = await problem
-                    if problem:
-                        return problem
+        """Ask a screen and its tabs to save; what one of them could not, if anything."""
+        tabs = [tab for pane in screen.query("TabPane") for tab in pane.children]
+        for holder in (screen, *tabs):
+            if save := getattr(holder, "save_pending", None):
+                problem = save()
+                if inspect.isawaitable(problem):
+                    problem = await problem
+                if problem:
+                    return problem
         return None
 
     async def _leave_field(self, screen: Screen) -> None:
@@ -262,6 +278,14 @@ class PreholeApp(App[None]):
 
     # -- navigation -----------------------------------------------------------------------------
 
+    def pop_screen(self) -> AwaitComplete:
+        """Take the top screen away; a dialog that is still asking is answered with no."""
+        screen = self.screen
+        # without an answer, whoever waits for one would wait for ever
+        if getattr(screen, "answered", None) is False:
+            return screen.dismiss(None)
+        return super().pop_screen()
+
     def climb_to(self, level: Screen) -> None:
         """Climb back up to a level that is open, saving on the way as leaving by esc does."""
         if self._climbing or level not in self.screen_stack:
@@ -277,12 +301,20 @@ class PreholeApp(App[None]):
             while level in self.screen_stack and self.screen is not level:
                 top = self.screen
                 if isinstance(top, DepthScreen):
-                    await self._leave_field(top)
-                    problem = await self._unsaved(top)
-                    if problem and not await self.push_screen_wait(
-                        Confirm("leave without saving?", clean(problem), "leave it")
-                    ):
-                        return
+                    focused = top.focused
+                    try:
+                        await self._leave_field(top)
+                        problem = await self._unsaved(top)
+                    except Exception as error:  # never leave a person unable to climb
+                        problem = str(error) or type(error).__name__
+                    if problem:
+                        yes = await self.push_screen_wait(
+                            Confirm("leave without saving?", clean(problem), "leave it")
+                        )
+                        if yes is False and focused is not None and focused.is_attached:
+                            top.set_focus(focused)  # back to what needs seeing to
+                        if not yes:
+                            return
                 await self.pop_screen()
         finally:
             self._climbing = False
@@ -294,10 +326,21 @@ class PreholeApp(App[None]):
             self.push_screen(WhereAmI())
 
     def action_docs(self) -> None:
-        """Open the guides in a browser; the address too, for a machine that has none."""
-        self.notify(DOCS_URL, title="the docs", timeout=8, markup=False)
+        """Open the guides in a browser."""
+        self.show_page(DOCS_URL)
+
+    def show_page(self, url: str) -> None:
+        """Open a page, or copy its address where there is no browser to open it."""
+        self.run_worker(self._show_page(url), group="browse", exit_on_error=False)
+
+    async def _show_page(self, url: str) -> None:
         # off the loop: starting a browser can take seconds
-        self.run_worker(partial(_browse, DOCS_URL), thread=True, exit_on_error=False)
+        if await asyncio.to_thread(browse, url):
+            title = "opening in your browser"
+        else:
+            self.copy_to_clipboard(url)
+            title = "no browser here, so copied"
+        self.notify(url, title=title, timeout=8, markup=False)
 
     def dig(self, slug: str, tab: str = "traffic") -> None:
         from prehole.tui.dig import Dig
