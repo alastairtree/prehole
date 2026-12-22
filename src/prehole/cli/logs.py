@@ -52,7 +52,8 @@ def _write_har(
     handle = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(handle, "w", encoding="utf-8") as file:
         file.write(text)
-    print(f"Wrote {len(entries)} entries to {out}.")
+    plural = "entry" if len(entries) == 1 else "entries"
+    print(f"Wrote {len(entries)} {plural} to {out}.")
 
 
 async def _follow(entries: object, denied: bool) -> None:

@@ -246,9 +246,9 @@ def test_set_get_edit(home, monkeypatch, tmp_path):
     monkeypatch.setenv("VISUAL", f"{sys.executable} {editor} nonsense[")
     assert "unchanged" in run("edit", "s", code=1).stderr
     assert home.profile_file("s").read_text() == before
-    monkeypatch.setenv("VISUAL", f"{sys.executable} {editor} '# kept~'")
+    monkeypatch.setenv("VISUAL", f"{sys.executable} {editor} #kept~")
     run("edit", "s")
-    assert home.profile_file("s").read_text().endswith("# kept\n")
+    assert home.profile_file("s").read_text().endswith("#kept\n")
     assert not list(home.profiles.glob(".edit-*"))
 
 

@@ -3,6 +3,7 @@ import os
 import socket
 import ssl
 import stat
+import sys
 from datetime import UTC, datetime, timedelta
 
 import aiohttp
@@ -65,7 +66,8 @@ async def test_ca_file_adds_to_the_system_store(home, monkeypatch):
     system = tls.generate_cert(home, "system")
     extra = tls.generate_cert(home, "extra")
     monkeypatch.setenv("SSL_CERT_FILE", str(system.cert))
-    for pair in (system, extra):
+    # SSL_CERT_FILE only stands in for the system's store where OpenSSL is what reads it
+    for pair in (system, extra) if sys.platform == "linux" else (extra,):
         runner, port = await serve(tls.local_context(Listen(cert=pair.name), home))
         try:
             url = f"https://127.0.0.1:{port}/"

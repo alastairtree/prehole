@@ -86,7 +86,9 @@ def home(tmp_path, monkeypatch) -> Home:
 
 
 def cli(*args: str, **kwargs) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([*PREHOLE, *args], capture_output=True, text=True, timeout=30, **kwargs)
+    return subprocess.run(
+        [*PREHOLE, *args], capture_output=True, encoding="utf-8", timeout=30, **kwargs
+    )
 
 
 def add(url: str, *extra: str, port: int = 0) -> None:
@@ -106,7 +108,7 @@ class Running:
     def __init__(self, *args: str) -> None:
         pipe = subprocess.PIPE
         self.process = subprocess.Popen(
-            [*PREHOLE, *args], stdin=pipe, stdout=pipe, stderr=pipe, text=True
+            [*PREHOLE, *args], stdin=pipe, stdout=pipe, stderr=pipe, encoding="utf-8"
         )
         self.out: queue.Queue[str] = queue.Queue()
         self.err: queue.Queue[str] = queue.Queue()

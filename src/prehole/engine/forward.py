@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import socket
 import struct
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -205,7 +206,8 @@ class Forwarder:
         # without chunks or a length (HTTP/1.0), only a reset tells a cut from an end
         if self.request.version < (1, 1) and transport is not None:
             if sock := transport.get_extra_info("socket"):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                now = struct.pack("hh" if os.name == "nt" else "ii", 1, 0)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, now)
             transport.abort()
         self.request.protocol.force_close()
 

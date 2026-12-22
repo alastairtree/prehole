@@ -164,7 +164,10 @@ def _editor() -> list[str]:
     command = os.environ.get("VISUAL") or os.environ.get("EDITOR")
     if not command:
         command = "notepad" if os.name == "nt" else "vi"
-    return shlex.split(command, posix=os.name != "nt")
+    if os.name != "nt":
+        return shlex.split(command)
+    # backslashes separate folders there, and the quotes stay on
+    return [part.strip('"') for part in shlex.split(command, posix=False)]
 
 
 def edit(name: Name = None) -> None:

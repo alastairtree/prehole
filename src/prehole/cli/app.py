@@ -39,7 +39,7 @@ def root(
         return
     if interactive():
         try:
-            from prehole.tui import run
+            from prehole.tui import run  # ty: ignore[import-not-found]
         except ImportError:
             pass
         else:
