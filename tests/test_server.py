@@ -7,6 +7,7 @@ import gzip
 import json
 import os
 import socket
+import sys
 import ssl
 
 import aiohttp
@@ -496,7 +497,9 @@ async def test_a_backend_dying_midway_does_not_look_finished(start_proxy, versio
     writer.close()
     server.close()
     assert not answer.endswith(b"0\r\n\r\n")
-    assert version == "1.1" or reset
+    # asyncio on Windows shuts a socket down before it closes it, so no reset can be sent there:
+    # an HTTP/1.0 client cannot tell, and the exchange below is all there is to see
+    assert version == "1.1" or reset or sys.platform == "win32"
     exchange = (await proxy.done())[0]
     assert exchange.verdict is Verdict.ERROR
 
