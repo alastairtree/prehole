@@ -132,10 +132,14 @@ def set_(
         raise UsageError("say what to set: KEY=VALUE")
     store = open_store()
     slug = pick(store, ref)
-    data = store.load(slug).model_dump(by_alias=True, mode="json")
-    for assignment in assignments:
-        _assign(data, assignment)
-    store.save(slug, _validated(data))
+
+    def change(profile: Profile) -> Profile:
+        data = profile.model_dump(by_alias=True, mode="json")
+        for assignment in assignments:
+            _assign(data, assignment)
+        return _validated(data)
+
+    store.update(slug, change)
     print(f"Saved {slug}.")
 
 

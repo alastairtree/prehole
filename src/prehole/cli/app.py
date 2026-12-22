@@ -38,13 +38,10 @@ def root(
     if ctx.invoked_subcommand is not None:
         return
     if interactive():
-        try:
-            from prehole.tui import run  # ty: ignore[import-not-found]
-        except ImportError:
-            pass
-        else:
-            run()
-            return
+        from prehole.tui import run
+
+        run()
+        return
     inspect.ls()
     sys.stdout.flush()
     note("\nprehole --help lists the commands.")

@@ -132,8 +132,9 @@ async def _read_metadata(session: aiohttp.ClientSession, issuer: str) -> Endpoin
             status, document = await _get_json(session, url)
         except (aiohttp.ClientSSLError, ssl.SSLError) as error:
             raise AuthError(
-                f"cannot verify the TLS certificate of {clean(issuer)}: set backend.ca_file "
-                "to the certificate authority that signed it"
+                f"the certificate of {clean(issuer)} is not trusted here: name the file of the "
+                "authority that signed it (extra CA file, backend.ca_file), or, if you are sure of "
+                "the server, stop checking (check certificate, backend.verify_tls)"
             ) from error
         except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as error:
             raise AuthError(

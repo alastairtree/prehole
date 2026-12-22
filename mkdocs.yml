@@ -51,6 +51,7 @@ nav:
   - Home: index.md
   - Quick start: quick-start.md
   - Guides:
+      - The terminal: guides/terminal.md
       - Prefect behind single sign-on: guides/prefect.md
       - AI agents: guides/ai-agents.md
   - Reference:

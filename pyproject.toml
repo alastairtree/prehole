@@ -1,6 +1,6 @@
 [project]
 name = "prehole"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local API proxies that handle the hard auth, show you every call, and keep tools on a short leash."
 readme = "README.md"
 license = "BSD-3-Clause"
@@ -12,10 +12,14 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Internet :: Proxy Servers",
 ]
 dependencies = [
@@ -63,12 +67,16 @@ ignore = ["S104", "RUF001", "RUF002", "RUF003", "RUF012", "ASYNC109", "ASYNC240"
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S", "ASYNC"]
+"scripts/**" = ["S"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
+# a test that hangs says where, and ends the run
+faulthandler_timeout = 100
+faulthandler_exit_on_timeout = true
 filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]
 
 [tool.ty.environment]

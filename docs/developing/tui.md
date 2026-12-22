@@ -19,7 +19,14 @@ bytes. Each screen shows less than it knows, and one key goes deeper.
 - The top line of every screen is the same `DepthBar`:
   `◉ prehole   surface ▸ Prefect ▸ #1042                         3 open · 1 shut   ▽ 2 deep`
   and the bottom line the same `KeyBar`: at most seven keys for what is focused, amber key + muted
-  word, `? more` last. Everything else is in `?` and the command palette (`ctrl+p`).
+  word, `? more` last (not while a text field has the focus, where `?` types). A click on a key
+  does what the key does; a range like `1-5` is muted and is not a button. Everything else is in
+  `?` and the command palette (`ctrl+p`).
+- `q` and `ctrl+q` first take the focus off the field being edited, so that it saves; if something
+  cannot be saved, they ask before leaving (again `ctrl+q` leaves). A tab may offer
+  `save_pending()`, returning the problem or `None`.
+- Text from outside (names, addresses, errors) is drawn through `clean()` and never read as
+  markup.
 
 ## Screens
 
@@ -39,14 +46,17 @@ A shut proxy is dimmed to two lines. A proxy that needs a person (sign-in, port 
 file) says what to do and which key does it. Read-only is a filled violet-free badge in teal, and
 the whole card border title carries `⊘`. Writes allowed is not badged.
 
-Keys: `enter` dig in, `space` open/shut, `n` new, `l` sign in, `c` connect (copy env), `r`
+Keys: `enter` dig in, `space` open/shut, `n` new, `l` sign in (or, when a key is missing, go and
+give it; not shown when there is neither), `c` connect (copy env), `r`
 read-only on/off, `d` duplicate, `e` edit settings, `s` share, `delete` fill in (remove, asks).
 
 **First start** (no profiles): the big hole fades in, one sentence of what prehole is for, and
 `enter` starts the wizard. No empty tables, ever.
 
-**Wizard** (new proxy): one question per step, the hole on the left getting deeper each step.
-1 what is it (recipes as a list with a one-line blurb; typing a URL works right here), 2 address
+**Wizard** (new proxy): one question per step, the hole on the left getting deeper each step (the
+hole is hidden under 110 columns). `q` does not quit here; `esc` goes back.
+1 what is it (recipes as a list with a one-line blurb; typing a URL works right here, and typing
+`import` picks importing), 2 address
 (probed live while you wait: "Found single sign-on: Keycloak, realm platform", a self-signed
 certificate is offered as a toggle, off by default), 3 credentials if it needs any (password
 field), 4 leash: *let everything through* / *read-only* / *I'll write rules*, 5 done: name, port,
@@ -87,5 +97,9 @@ tours.
   most 15 refreshes a second. A flood of requests must not make the UI lag or the proxies slow:
   300 requests a second is the test.
 - Works at 80×24, looks its best at 120×36. No layout overflow at either.
-- Every action is an `action_*` with a binding and a command palette entry.
+- Every action is an `action_*` with a binding and a command palette entry. The palette takes the
+  described, shown bindings of the screen and of the focused widget and its parents by itself.
+- One level per proxy: digging into one that is open climbs back to it.
+- A profile from someone else with control characters or direction marks anywhere is refused by
+  `Store.parse_import` (notes may hold newlines and tabs).
 - Tests drive the real app with `run_test()` against a real supervisor and backend.

@@ -36,9 +36,12 @@ if TYPE_CHECKING:
 def _set_enabled(name: str | None, enabled: bool) -> None:
     store = open_store()
     slug = pick(store, name)
-    profile = store.load(slug)
-    profile.enabled = enabled
-    store.save(slug, profile)
+
+    def change(profile: Profile) -> Profile:
+        profile.enabled = enabled
+        return profile
+
+    store.update(slug, change)
     print(f"{'Enabled' if enabled else 'Disabled'} {slug}.")
 
 

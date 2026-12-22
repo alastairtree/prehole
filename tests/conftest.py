@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
@@ -15,10 +16,17 @@ from prehole.auth.base import Authenticator
 from prehole.engine.events import Bus, Event, EventKind, Exchange
 from prehole.engine.server import ProxyServer
 from prehole.paths import Home
-from prehole.profile import Profile
+from prehole.profile import FIRST_PROXY_PORT, Profile
 from prehole.secrets import Secrets
 
 Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
+
+
+@pytest.fixture(autouse=True)
+def _ports_of_this_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests that run in parallel must not both find the same port free, then both open it."""
+    worker = int(os.environ.get("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw"))
+    monkeypatch.setattr("prehole.store.FIRST_PROXY_PORT", FIRST_PROXY_PORT + 300 * worker)
 
 
 class Backend:

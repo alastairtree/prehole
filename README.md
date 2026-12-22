@@ -7,12 +7,16 @@
 [Quick start](https://alastairtree.github.io/prehole/quick-start/) ·
 [Changelog](CHANGELOG.md)
 
+![Requests from three tools falling down the hole, then one of them up close](https://raw.githubusercontent.com/alastairtree/prehole/main/docs/assets/demo.webp)
+
 Point a tool at `http://127.0.0.1:7735` instead of at the real API. Prehole signs in, keeps the token
 fresh, and passes the request on. The tool never sees a credential worth stealing.
 
 ```bash
 uv tool install git+https://github.com/alastairtree/prehole
 ```
+
+Then run `prehole` and follow the hole down, or do the same in three lines:
 
 ```console
 $ prehole add https://platform.example.org/pipelines --recipe prefect --name prefect
@@ -31,6 +35,8 @@ $ prehole exec prefect -- prefect work-pool ls
   leaves your machine.
 - **Keeping keys to yourself.** API keys go in at prehole and stay there. The tool gets a throwaway
   password for a local port.
+
+Runs on Linux, macOS and Windows, with Python 3.11 to 3.15.
 
 Each backend is one small TOML file without secrets, so you can send it to a friend.
 

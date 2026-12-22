@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
-import shlex
 import signal
 import sys
-from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated
 
 import typer
@@ -28,6 +25,7 @@ from prehole.cli.common import (
     styled,
 )
 from prehole.cli.printer import exchange_json, exchange_line
+from prehole.shell import Shell, assignments, current
 
 if TYPE_CHECKING:
     from prehole.engine.server import ProxyServer
@@ -138,32 +136,9 @@ def up(
     asyncio.run(_up(store, only, quiet, as_json))
 
 
-class Shell(StrEnum):
-    bash = "bash"
-    zsh = "zsh"
-    fish = "fish"
-    powershell = "powershell"
-    dotenv = "dotenv"
-
-
-def _export(shell: Shell, name: str, value: str) -> str:
-    if shell is Shell.fish:
-        escaped = value.replace("\\", "\\\\").replace("'", "\\'")
-        return f"set -gx {name} '{escaped}';"
-    if shell is Shell.powershell:
-        # PowerShell also ends a single quoted string at the typographic quotes
-        escaped = re.sub("(['‘’‚‛])", r"\1\1", value)
-        return f"$env:{name} = '{escaped}'"
-    if shell is Shell.dotenv:
-        escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
-        escaped = escaped.replace("\n", "\\n").replace("\r", "\\r")
-        return f'{name}="{escaped}"'
-    return f"export {name}={shlex.quote(value)}"
-
-
 def env(
     name: Name = None,
-    shell: Annotated[Shell | None, typer.Option("--shell", help="Default: from $SHELL.")] = None,
+    shell: Annotated[Shell | None, typer.Option("--shell", help="Default: the one in use.")] = None,
 ) -> None:
     """Print the variables that point tools at a proxy: eval "$(prehole env NAME)"."""
     store = open_store()
@@ -173,14 +148,8 @@ def env(
     url = live[1] if live else local_url(profile)
     if not url:
         raise CliError(f"{slug} picks its port when it starts: run prehole up {slug} first")
-    if shell is None:
-        current = os.path.basename(os.environ.get("SHELL", ""))  # noqa: PTH119
-        if current in Shell.__members__:
-            shell = Shell[current]
-        else:
-            shell = Shell.powershell if os.name == "nt" else Shell.bash
-    for key, value in client_env(store, slug, profile, url).items():
-        print(_export(shell, key, value))
+    for line in assignments(client_env(store, slug, profile, url), shell or current()):
+        print(line)
     if not live:
         sys.stdout.flush()
         note(f"# {slug} is not running yet: prehole up {slug}")

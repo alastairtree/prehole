@@ -6,6 +6,7 @@ import stat
 import threading
 import tomllib
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -507,3 +508,48 @@ def test_import_warnings():
         "id.example",
     ):
         assert word in text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '[backend]\nca_file = "/x\\u001b]2;t\\u0007.pem"',
+        '[backend]\nca_file = "/x\\u009b31m.pem"',
+        '[backend]\nca_file = "/x\\u007f"',
+        '[headers.set]\nX-A = "\\u202eabc"',
+        '[oauth]\nissuer = "https://x"\nscopes = ["a\\u2066"]',
+        '[oauth]\nissuer = "https://x"\n[oauth.extra_params]\n"a\\u001b" = "b"',
+        '[client.env]\nMY_API_URL = "{url}\\u001b[2J"',
+        '[policy]\ndeny = ["GET /a\\nb"]',
+        'notes = "a\\rb"',
+        '"a\\u200f" = 1',
+    ],
+)
+def test_hidden_characters_are_refused_at_any_depth(store, text):
+    with pytest.raises(StoreError, match="control characters"):
+        store.parse_import(f'url = "https://x"\n{text}')
+
+
+def test_notes_may_run_over_lines(store):
+    assert store.parse_import('url = "https://x"\nnotes = "a\\n\\tb"').notes == "a\n\tb"
+
+
+def test_changes_made_at_the_same_time_are_all_kept(home):
+    slug = Store(home).create(Profile(name="a", url="https://a.example"))
+
+    def deny(n: int) -> None:
+        def change(profile: Profile) -> Profile:
+            profile.policy.deny.append(f"/{n}")
+            return profile
+
+        Store(home).update(slug, change)
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(deny, range(40)))
+    assert sorted(Store(home).load(slug).policy.deny) == sorted(f"/{n}" for n in range(40))
+
+
+def test_a_profile_that_is_gone_is_not_changed(home):
+    with pytest.raises(StoreError):
+        Store(home).update("gone", lambda profile: profile)
+    assert not list(home.profiles.glob(".gone*"))

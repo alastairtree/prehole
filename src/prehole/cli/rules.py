@@ -40,22 +40,25 @@ def _change(kind: str, args: list[str], remove: bool) -> None:
         raise UsageError(f"say which rule: prehole {kind} NAME '/path/**'")
     store = open_store()
     slug = pick(store, ref)
-    profile = store.load(slug)
-    rules: list[str] = list(getattr(profile.policy, kind))
-    for rule in new:
-        if remove:
+
+    def change(profile: Profile) -> Profile:
+        rules: list[str] = list(getattr(profile.policy, kind))
+        for rule in new:
+            if remove:
+                if rule not in rules:
+                    raise CliError(f"{slug} has no {kind} rule {rule!r}")
+                rules.remove(rule)
+                continue
+            try:
+                Rule.parse(rule)
+            except ValueError as error:
+                raise CliError(str(error)) from None
             if rule not in rules:
-                raise CliError(f"{slug} has no {kind} rule {rule!r}")
-            rules.remove(rule)
-            continue
-        try:
-            Rule.parse(rule)
-        except ValueError as error:
-            raise CliError(str(error)) from None
-        if rule not in rules:
-            rules.append(rule)
-    setattr(profile.policy, kind, rules)
-    store.save(slug, profile)
+                rules.append(rule)
+        setattr(profile.policy, kind, rules)
+        return profile
+
+    profile = store.update(slug, change)
     _print(profile)
 
 
@@ -92,9 +95,12 @@ def read_only(
         raise UsageError("read-only is on or off")
     store = open_store()
     slug = pick(store, ref)
-    profile = store.load(slug)
-    profile.policy.read_only = value == "on"
-    store.save(slug, profile)
+
+    def change(profile: Profile) -> Profile:
+        profile.policy.read_only = value == "on"
+        return profile
+
+    store.update(slug, change)
     print(f"Read-only is {value} for {slug}.")
 
 

@@ -207,10 +207,13 @@ class Supervisor:
         await self._set_enabled(slug, False)
 
     async def _set_enabled(self, slug: str, enabled: bool) -> None:
-        profile = self.store.load(slug)
-        if profile.enabled != enabled:
+        def change(profile: Profile) -> Profile | None:
+            if profile.enabled == enabled:
+                return None
             profile.enabled = enabled
-            self.store.save(slug, profile)
+            return profile
+
+        self.store.update(slug, change)
         await self.refresh()
         async with self._lock:
             if proxy := self.proxies.get(slug):
