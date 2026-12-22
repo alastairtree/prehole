@@ -133,7 +133,8 @@ async def test_200_large_downloads_at_once_stay_within_the_bound(start_proxy, cl
         response = web.StreamResponse()
         response.content_length = size + 1
         await response.prepare(request)
-        await response.write(b"x" * size)
+        # no letter: what may be the start of a password is held back until more has come
+        await response.write(b"." * size)
         await release.wait()  # all of them stay running
         await response.write(b"!")
         return response
