@@ -1,4 +1,4 @@
-# Windows, WSL and containers
+# Running prehole on Windows with WSL and containers
 
 Your tools may live in WSL or a dev container while your browser lives in Windows. Prehole can run on
 either side. What changes is the address the other side uses.

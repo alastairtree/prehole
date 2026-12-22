@@ -8,7 +8,7 @@ from typing import Annotated
 import typer
 
 from prehole import DOCS_URL, __version__
-from prehole.cli import add, auth, config, execute, inspect, logs, profiles, rules, serve
+from prehole.cli import add, auth, config, execute, inspect, logs, profiles, rules, serve, tunnels
 from prehole.cli.common import Group, interactive, note
 
 app = typer.Typer(
@@ -59,6 +59,7 @@ app.command("recipes")(inspect.recipes)
 app.command("up")(serve.up)
 app.command("exec", cls=execute.ExecCommand)(execute.exec_)
 app.command("env")(serve.env)
+app.command("tunnel")(tunnels.tunnel)
 
 app.command("login")(auth.login)
 app.command("logout")(auth.logout)

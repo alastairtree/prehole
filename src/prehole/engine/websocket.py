@@ -13,11 +13,12 @@ from aiohttp import WSCloseCode, WSMsgType, web
 
 from ..auth.base import Authenticator, SignInRequired
 from ..auth.oauth import ProviderUnavailable
-from ..net import proxy_for
+from ..net import proxy_for_session
+from ..tunnel import Lease
 from . import replies
 from .events import EventKind, Verdict
 from .exchange import Config, Tracked
-from .forward import describe, prepare_response, unfit
+from .forward import describe, prepare_response, tunnel_trouble, unfit
 from .headers import UnresolvedPlaceholder, mask_text
 from .localauth import check_headers, first_message
 from .policy import BadPath
@@ -91,6 +92,8 @@ class WebsocketRelay:
     revoked: asyncio.Event = field(default_factory=asyncio.Event)
     _signed_in_with: str | bytes = ""
     _masker: Masker | None = None
+    tunnel: Lease | None = None
+    mark: int = 0  # the tunnel's, when the socket was opened
 
     __hash__ = object.__hash__
 
@@ -186,6 +189,8 @@ class WebsocketRelay:
         return client
 
     async def _connect(self, offered: list[str]) -> _Backend | web.Response:
+        if self.tunnel is not None:
+            self.mark = self.tunnel.mark()
         try:
             signed = await self._sign()
             self.tracked.ex.backend_url = shown_url(self.config, self.target, self.tracked)
@@ -210,6 +215,9 @@ class WebsocketRelay:
             self.tracked.note("timed out connecting to the backend", Verdict.ERROR)
             return replies.error(504, "backend_timeout", self.tracked.ex.note)
         except (aiohttp.ClientError, OSError, ValueError) as error:
+            if lost := tunnel_trouble(error, self.tunnel, self.mark):
+                self.tracked.note(lost.message, Verdict.ERROR)
+                return replies.error(502, lost.code, lost.message)
             self.tracked.note(describe(error), Verdict.ERROR)
             return replies.error(502, "backend_unreachable", self.tracked.ex.note)
         if self.config.profile.backend.mask_credentials:
@@ -231,7 +239,7 @@ class WebsocketRelay:
             autoclose=False,
             max_msg_size=_MAX_MESSAGE,
             timeout=aiohttp.ClientWSTimeout(ws_close=_CLOSE_TIMEOUT),  # ty: ignore[unknown-argument]
-            proxy=proxy_for(self.config.profile.url),
+            proxy=proxy_for_session(self.session, self.config.profile.url),
         )
 
     def _refused(self, status: int, received, signed: Signed) -> web.Response:
@@ -325,7 +333,10 @@ class WebsocketRelay:
                 self.tracked.note("client disconnected")
                 await _close(backend, WSCloseCode.GOING_AWAY)
             else:
-                self.tracked.note("the backend broke off", Verdict.ERROR)
+                why = "the backend broke off"
+                if self.tunnel is not None and self.tunnel.broke_since(self.mark):
+                    why = f"the ssh tunnel to {self.tunnel.status.host} broke"
+                self.tracked.note(why, Verdict.ERROR)
                 # cut, as the backend did: a close frame would make it look orderly
                 if self.request.transport is not None:
                     self.request.transport.abort()

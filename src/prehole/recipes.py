@@ -124,6 +124,18 @@ RECIPES: dict[str, Recipe] = {
             icon="◇",
         ),
         Recipe(
+            key="oidc",
+            title="OpenID Connect",
+            blurb="An API behind single sign-on.",
+            url_hint="https://api.example.com",
+            setup_hint=(
+                "Register a public client (PKCE) with your identity provider, id `prehole`, "
+                f"redirect URI {_REDIRECT}."
+            ),
+            icon="◎",
+            needs_oauth=True,
+        ),
+        Recipe(
             key="api-key",
             title="API key",
             blurb="An API that takes a key in a header.",
@@ -144,33 +156,33 @@ RECIPES: dict[str, Recipe] = {
             make=_bearer,
         ),
         Recipe(
-            key="oidc",
-            title="OpenID Connect",
-            blurb="An API behind single sign-on.",
-            url_hint="https://api.example.com",
-            setup_hint=(
-                "Register a public client (PKCE) with your identity provider, id `prehole`, "
-                f"redirect URI {_REDIRECT}."
+            key="github",
+            title="GitHub",
+            blurb="The GitHub REST and GraphQL API.",
+            url_hint="https://api.github.com",
+            url="https://api.github.com",
+            setup_hint="Create a fine-grained token with only the access your tools need.",
+            icon="◐",
+            secret_prompts=(
+                SecretPrompt(
+                    "token",
+                    "Personal access token",
+                    "https://github.com/settings/personal-access-tokens",
+                ),
             ),
-            icon="◎",
-            needs_oauth=True,
-        ),
-        Recipe(
-            key="prefect",
-            title="Prefect",
-            blurb="A Prefect server behind single sign-on.",
-            url_hint="https://example.com/pipelines",
-            setup_hint=(
-                "Give the address of the Prefect UI. Your identity provider needs a public "
-                f"client, id `prehole`, redirect URI {_REDIRECT}."
-            ),
-            icon="◆",
-            needs_oauth=True,
-            make=_prefect,
-            tool="prefect CLI",
-            env={"PREFECT_API_URL": "{url}/api", "PREFECT_API_AUTH_STRING": "{user}:{password}"},
-            example="prefect flow-run ls",
-            exec_example=("prefect", "flow-run", "ls"),
+            make=_github,
+            tool="gh CLI",
+            # gh ignores GITHUB_API_URL, but `gh api` takes a whole URL, and sends this token to it
+            env={
+                "GITHUB_API_URL": "{url}",
+                "GITHUB_TOKEN": "{key}",
+                "GH_ENTERPRISE_TOKEN": "{key}",
+            },
+            # The rest of gh works with prehole as its HTTP proxy, talking to github.localhost.
+            # GH_TOKEN beats a token the person already has.
+            exec_env={"HTTP_PROXY": "{url}", "GH_HOST": "github.localhost", "GH_TOKEN": "{key}"},
+            example='gh api "$GITHUB_API_URL/user"',
+            exec_example=("gh", "repo", "view", "cli/cli"),
         ),
         Recipe(
             key="openai",
@@ -208,33 +220,21 @@ RECIPES: dict[str, Recipe] = {
             exec_example=("claude", "-p", "say hi"),
         ),
         Recipe(
-            key="github",
-            title="GitHub",
-            blurb="The GitHub REST and GraphQL API.",
-            url_hint="https://api.github.com",
-            url="https://api.github.com",
-            setup_hint="Create a fine-grained token with only the access your tools need.",
-            icon="◐",
-            secret_prompts=(
-                SecretPrompt(
-                    "token",
-                    "Personal access token",
-                    "https://github.com/settings/personal-access-tokens",
-                ),
+            key="prefect",
+            title="Prefect",
+            blurb="A Prefect server behind single sign-on.",
+            url_hint="https://example.com/pipelines",
+            setup_hint=(
+                "Give the address of the Prefect UI. Your identity provider needs a public "
+                f"client, id `prehole`, redirect URI {_REDIRECT}."
             ),
-            make=_github,
-            tool="gh CLI",
-            # gh ignores GITHUB_API_URL, but `gh api` takes a whole URL, and sends this token to it
-            env={
-                "GITHUB_API_URL": "{url}",
-                "GITHUB_TOKEN": "{key}",
-                "GH_ENTERPRISE_TOKEN": "{key}",
-            },
-            # The rest of gh works with prehole as its HTTP proxy, talking to github.localhost.
-            # GH_TOKEN beats a token the person already has.
-            exec_env={"HTTP_PROXY": "{url}", "GH_HOST": "github.localhost", "GH_TOKEN": "{key}"},
-            example='gh api "$GITHUB_API_URL/user"',
-            exec_example=("gh", "repo", "view", "cli/cli"),
+            icon="◆",
+            needs_oauth=True,
+            make=_prefect,
+            tool="prefect CLI",
+            env={"PREFECT_API_URL": "{url}/api", "PREFECT_API_AUTH_STRING": "{user}:{password}"},
+            example="prefect flow-run ls",
+            exec_example=("prefect", "flow-run", "ls"),
         ),
     )
 }

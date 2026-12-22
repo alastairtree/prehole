@@ -4,22 +4,24 @@ An agent that can run `curl` with your API key can do anything you can. Prehole 
 instead of a key, and you decide what that address lets through.
 
 ```bash
-prehole add https://api.github.com --recipe github --name github --read-only
-prehole exec github -- my-agent "summarise the open issues"
+prehole add https://api.example.com --recipe oidc --name reports --read-only
+prehole login reports
+prehole exec reports -- my-agent "summarise this week's report"
 ```
 
-The agent gets `GITHUB_API_URL` and a throwaway credential. It never sees the token: not in its
-environment, not in its arguments, and not in a response that echoes it.
+That is [an API behind single sign-on](single-sign-on.md); one with [a key](tools.md) works the same way. The agent gets
+`PREHOLE_URL` and a throwaway password. It never sees the token: not in its environment, not in its
+arguments, and not in a response that echoes it.
 
 ## Tighten the leash
 
 Start with read-only, then narrow it to the paths the job needs:
 
 ```bash
-prehole read-only github on
-prehole allow github '/repos/my-org/my-repo/**'
-prehole deny github '/repos/*/*/actions/secrets/**'
-prehole test github GET /repos/other/repo      # would this be let through? why?
+prehole read-only reports on
+prehole allow reports '/reports/**'
+prehole deny reports '/reports/*/salaries/**'
+prehole test reports GET /users/42             # would this be let through? why?
 ```
 
 A refused request never leaves your machine. The agent gets a `403` that says what refused it, so
@@ -35,16 +37,16 @@ whole request and response, and ++x++ refuses calls like it from then on.
 Afterwards the access log has the lot:
 
 ```bash
-prehole logs github --denied
+prehole logs reports --denied
 ```
 
-`prehole logs github --clear` deletes them when you are done.
+`prehole logs reports --clear` deletes them when you are done.
 
 Turn on full capture to keep bodies too, as a HAR file that browser developer tools can open:
 
 ```bash
-prehole set github logging.bodies=true
-prehole logs github --har -o investigation.har
+prehole set reports logging.bodies=true
+prehole logs reports --har -o investigation.har
 ```
 
 ## What this does and does not protect
@@ -58,5 +60,5 @@ prehole*. It is not a sandbox:
 - A tool that also has network access can go to the backend directly. It has no credential there,
   but block it at the network if that matters.
 
-How a container reaches prehole is in [Windows, WSL and containers](wsl-and-containers.md). Keep the
+How a container reaches prehole is in [Running prehole on Windows with WSL and containers](wsl-and-containers.md). Keep the
 local credentials on, and use HTTPS if the network in between is not yours.

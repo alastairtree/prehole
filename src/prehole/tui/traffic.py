@@ -89,6 +89,10 @@ def note_of(item: Source) -> tuple[str, str]:
         counts = f"↑{item.messages_in} ↓{item.messages_out}"
         return counts + ("" if item.done else " live"), style.AMBER
     if item.verdict == Verdict.ERROR or (item.note and (item.status or 0) >= 500):
+        # the column is narrow: say what broke before which machine
+        if item.note.startswith("the ssh tunnel to "):
+            why = item.note.partition(": ")[2]
+            return (f"tunnel down: {why}" if why else "tunnel broke"), style.ROSE
         return item.note or "backend failed", style.ROSE
     if item.note:
         return item.note, style.MUTED

@@ -6,7 +6,7 @@ from prehole.engine.policy import PolicyEngine
 from prehole.profile import OAuth, Profile
 from prehole.recipes import PREFECT_READS, RECIPES, client_templates, suggest
 
-KEYS = ["custom", "api-key", "bearer", "oidc", "prefect", "openai", "anthropic", "github"]
+KEYS = ["custom", "oidc", "api-key", "bearer", "github", "openai", "anthropic", "prefect"]
 
 
 def test_all_recipes_present():

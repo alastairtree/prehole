@@ -20,7 +20,10 @@ from ..paths import Home
 from ..profile import Profile
 from ..recipes import client_templates
 from ..secrets import Secrets
+from ..store import Store
 from ..tls import TlsError, local_context
+from ..tunnel import Lease, TunnelPool, TunnelState, TunnelStatus
+from ..via import parse_via
 from . import replies
 from .body import RequestBody, expects_continue
 from .events import Body, Bus, Event, EventKind, Exchange, Verdict
@@ -110,6 +113,7 @@ class ProxyServer:
         authenticator: Authenticator | None = None,
         *,
         advertise: bool = True,
+        tunnels: TunnelPool | None = None,
     ) -> None:
         self.slug = slug
         self._advertise = advertise  # in a run file, for other preholes to find
@@ -133,6 +137,9 @@ class ProxyServer:
         self._session: aiohttp.ClientSession | None = None
         self._tasks: set[asyncio.Task] = set()
         self._stopping = False
+        self.tunnels = tunnels or TunnelPool()
+        self._lease: Lease | None = None
+        self._tunnel_said = ""
 
     @property
     def port(self) -> int:
@@ -181,6 +188,39 @@ class ProxyServer:
         """The variables that point a tool at this proxy."""
         return self.client_vars().shell
 
+    @property
+    def tunnel(self) -> Lease | None:
+        """This proxy's hold on its tunnel, while it runs and has one."""
+        return self._lease
+
+    def tunnel_status(self) -> TunnelStatus | None:
+        """Where the tunnel stands; None without one."""
+        if not self.profile.tunnel.via:
+            return None
+        if self._lease is None:
+            via = self.profile.tunnel.via
+            return TunnelStatus(TunnelState.CLOSED, via, parse_via(via).host)
+        return self._lease.status
+
+    def _tunnel_changed(self, status: TunnelStatus) -> None:
+        if status.state is TunnelState.CLOSED:
+            return
+        said = f"tunnel to {status.host}: {status.state.value.replace('_', ' ')}"
+        if status.detail:
+            said += f", {status.detail}"
+        if said != self._tunnel_said:
+            self._tunnel_said = said
+            self._announce(said)
+
+    def _tunnel_secrets(self) -> dict[str, str]:
+        return self.secrets.values
+
+    def _keep_secret(self, name: str, value: str) -> None:
+        def change(secrets: Secrets) -> None:
+            secrets.values[name] = value
+
+        Store(self.home).update_secrets(self.slug, change)
+
     def _announce(self, message: str) -> None:
         self.bus.publish(Event(EventKind.PROXY, self.slug, message=message))
 
@@ -207,6 +247,8 @@ class ProxyServer:
             raise
         self.state = ProxyState.RUNNING
         self.started_at = time.time()
+        if self._lease is not None:
+            self._lease.start()  # in the background: the local port is open already
         await self.authenticator.start()
         self._announce(f"listening at {self.url}")
 
@@ -215,7 +257,22 @@ class ProxyServer:
         listen = self.profile.listen
         self._port = listen.port
         context = local_context(listen, self.home) if listen.https else None
-        self._session = new_session(self.profile.backend)
+        if self.profile.tunnel.via:
+            self._tunnel_said = ""
+            self._lease = self.tunnels.lease(
+                self.profile.tunnel,
+                self.home,
+                slug=self.slug,
+                connect_timeout=self.profile.backend.connect_timeout,
+                secrets=self._tunnel_secrets,
+                save=self._keep_secret,
+                listener=self._tunnel_changed,
+            )
+        # only the sign-in settings say whether tokens are fetched through it
+        if hasattr(self.authenticator, "route"):
+            signs_far = self.profile.tunnel.sign_in
+            self.authenticator.route = self._lease if signs_far else None  # ty: ignore[invalid-assignment]
+        self._session = new_session(self.profile.backend, self._lease)
         self._session.trace_configs.append(refuse_redirects())
         self._web = replies.Server(
             self._handle,
@@ -289,6 +346,9 @@ class ProxyServer:
         if self._session is not None:
             await self._session.close()
             self._session = None
+        if self._lease is not None:
+            await self._lease.release()
+            self._lease = None
 
     def reconfigure(self, profile: Profile, secrets: Secrets) -> bool:
         """Apply what can be applied live. True: nothing was, as it takes a restart."""
@@ -298,6 +358,7 @@ class ProxyServer:
         if (
             profile.listen != old.listen
             or profile.url != old.url
+            or profile.tunnel != old.tunnel
             or profile.oauth != old.oauth
             or (profile.oauth is not None and profile.backend != old.backend)
             or any(getattr(profile.backend, n) != getattr(old.backend, n) for n in connect)
@@ -305,7 +366,13 @@ class ProxyServer:
             return True
         if secrets != self.secrets and (reload := getattr(self.authenticator, "reload", None)):
             reload(secrets)
+        retry = self._lease is not None and any(
+            secrets.values.get(name) != self.secrets.values.get(name)
+            for name in ("ssh_password", "ssh_passphrase")
+        )
         self.profile, self.secrets = profile, secrets
+        if retry and self._lease is not None:
+            self._lease.wake()
         if self._config is not None:
             # the profile's rules were checked when it was validated
             self._config = Config(profile, secrets, PolicyEngine(profile.policy))
@@ -489,6 +556,7 @@ class ProxyServer:
                 message_auth=message_auth,
                 current=self._current,
                 open_sockets=self._websockets,
+                tunnel=self._lease,
             )
             return await relay.run()
-        return await Forwarder(*arguments, body=body).run()
+        return await Forwarder(*arguments, body=body, tunnel=self._lease).run()

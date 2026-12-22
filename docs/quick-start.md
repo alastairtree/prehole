@@ -21,18 +21,29 @@ The first start walks you through it: what you are connecting to, its address, h
 signed in to (prehole usually finds that out itself), and how much a tool may do. ++enter++ all the
 way through is a sensible answer.
 
-Prefer one line? The same thing:
+Prefer one line? This is an API behind single sign-on, for reading only:
+
+```bash
+prehole add https://api.example.com --recipe oidc --name reports --read-only
+prehole login reports
+```
+
+Your browser opens, once. The identity provider has to know prehole:
+[what to ask for](guides/single-sign-on.md#the-client-at-your-identity-provider).
+
+No such API at hand? GitHub does nicely, and the rest of this page works with it:
 
 ```bash
 prehole add https://api.github.com --recipe github --name github --read-only
 ```
 
-It asks for the token without showing it. The token goes in a file only you can read, never in
+It asks for a token without showing it. The token goes in a file only you can read, never in
 your shell history.
 
 ## 3. Point a tool at it
 
 ```bash
+prehole exec reports -- claude "What changed in this week's report?"
 prehole exec github -- gh repo view cli/cli
 ```
 
@@ -69,8 +80,10 @@ start picks up where you left off.
 
 ## Next
 
-- [Windows, WSL and containers](guides/wsl-and-containers.md): one prehole for all of them
-- [GitHub, OpenAI and Anthropic](guides/tools.md)
-- [Prefect behind single sign-on](guides/prefect.md)
+- [An API behind single sign-on](guides/single-sign-on.md): any API, for tools that cannot sign in
 - [AI agents and other tools you half trust](guides/ai-agents.md)
+- [GitHub, OpenAI and Anthropic](guides/tools.md)
+- [Running prehole on Windows with WSL and containers](guides/wsl-and-containers.md)
+- [Share a proxy](guides/sharing.md) with a friend or a team
+- [Prefect behind single sign-on](guides/prefect.md)
 - [Every setting](reference/configuration.md)

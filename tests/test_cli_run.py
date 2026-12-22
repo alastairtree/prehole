@@ -309,7 +309,7 @@ def test_login_through_a_browser(backend, home, monkeypatch):
         return True
 
     monkeypatch.setattr("webbrowser.open", browser)
-    monkeypatch.setattr("prehole.cli.auth._pasted_lines", asyncio_queue)
+    monkeypatch.setattr("prehole.cli.auth.lines", asyncio_queue)
     # openid would need an id_token with the nonce
     invoke("set", "p", "oauth.scopes=email")
     out = invoke("login").output
@@ -328,7 +328,7 @@ def test_login_through_a_browser(backend, home, monkeypatch):
 def asyncio_queue():
     import asyncio
 
-    return asyncio.Queue()
+    return asyncio.Queue(), lambda: None
 
 
 @posix

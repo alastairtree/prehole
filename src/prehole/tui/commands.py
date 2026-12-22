@@ -13,7 +13,7 @@ from textual.screen import Screen
 
 from prehole.engine.server import ProxyState
 from prehole.store import missing_secrets
-from prehole.tui import card
+from prehole.tui import card, tunnel
 from prehole.tui.guide import bound, key_names
 from prehole.tui.traffic import clean
 
@@ -40,6 +40,8 @@ def commands(app: PreholeApp) -> Iterator[Command]:
         elif missing_secrets(proxy.profile, proxy.secrets):
             yield f"{name}: add its key", "it needs one", partial(card.sign_in, app, slug)
         yield f"{name}: connect", "copy the settings for a tool", partial(card.copy_env, app, slug)
+        if proxy.profile.tunnel.via:
+            yield f"{name}: try the tunnel", "again, now", partial(tunnel.poke, app, slug)
         yield (
             f"{name}: read-only {'off' if read_only else 'on'}",
             "let writes through" if read_only else "refuse anything that writes",

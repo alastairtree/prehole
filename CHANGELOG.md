@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0
+
+- Send a proxy's requests from another machine, over ssh or through a SOCKS proxy you already run:
+  `prehole add http://localhost:8080 --via me@server`. See
+  [the guide](https://alastairtree.github.io/prehole/guides/ssh-tunnel/).
+- In the terminal: an optional *reached from* box in the new-proxy wizard, a *send from another
+  machine* group in the settings with a test, questions for host keys, passwords and codes, and the
+  far machine's name in the proxy's hole. `T` tries a tunnel again.
+- `prehole tunnel NAME` connects, asks what must be asked and checks that the backend answers.
+- An address in a notice links to all of it, also where it wraps.
+- *An API behind single sign-on* comes second in the list of what to connect to, and `prehole add` says what the
+  identity provider needs when it found one.
+- New guides: [An API behind single sign-on](https://alastairtree.github.io/prehole/guides/single-sign-on/) and
+  [Share a proxy](https://alastairtree.github.io/prehole/guides/sharing/).
+
 ## 0.3.0
 
 Now on PyPI: `uv tool install prehole`.

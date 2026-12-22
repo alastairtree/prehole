@@ -23,6 +23,8 @@ from prehole.profile import Profile
 from prehole.store import StoreError
 from prehole.tui.toggle import Toggle, flat
 from prehole.tui.traffic import clean
+from prehole.tui.tunnel import PasteInput, TunnelPanel
+from prehole.tunnel.command import looks_like_ssh, parse_where
 
 if TYPE_CHECKING:
     from prehole.tui.app import PreholeApp
@@ -216,6 +218,15 @@ GROUPS: list[tuple[str, list[Setting]]] = [
         ],
     ),
     (
+        "send from another machine",
+        [
+            S("tunnel.via", "send from", "me@server, or paste an ssh command; empty: here"),
+            S("tunnel.key_file", "ssh key", "a private key, besides your usual ones"),
+            S("tunnel.jump", "jump through", "machines on the way, like ssh -J"),
+            B("tunnel.sign_in", "sign-in too", "fetch tokens from there as well"),
+        ],
+    ),
+    (
         "headers",
         [
             S(
@@ -376,7 +387,8 @@ class Field(Horizontal):
             control.disabled = bool(self.locked)
             keys = SettingsTab.LINES_KEYS
         else:
-            control = flat(Input(self.shown, select_on_focus=False))
+            box = PasteInput if s.path == "tunnel.via" else Input
+            control = flat(box(self.shown, select_on_focus=False))
             control.disabled = bool(self.locked)
         control.__dict__["KEYS"] = keys
         yield control
@@ -556,6 +568,8 @@ class SettingsTab(VerticalScroll, can_focus=True):
             for setting in settings:
                 value = _get(data, setting.path)
                 yield Field(setting, value, f"profiles/{self.slug}.toml")
+            if section == "tunnel":
+                yield TunnelPanel(self.slug)
         yield DocsLink("", "settings reference ↗", id="where")
 
     def on_resize(self, event: events.Resize) -> None:
@@ -572,6 +586,8 @@ class SettingsTab(VerticalScroll, can_focus=True):
                 continue
             if field.children:  # a field on its way out has nothing to show in
                 field.show(_get(data, field.setting.path))
+        for panel in self.query(TunnelPanel):
+            panel.show()
 
     async def apply(self, field: Field) -> bool:
         """Save one field if it changed; say what is wrong in place if it cannot be."""
@@ -581,6 +597,11 @@ class SettingsTab(VerticalScroll, can_focus=True):
             return True
         try:
             value = field.current()
+            # a pasted ssh command says the key and the jump too
+            where = parse_where(value) if path == "tunnel.via" and value else None
+            command = where is not None and looks_like_ssh(value.strip())
+            if where:
+                value = where.via
             if not field.is_text and value == field.value:
                 return True  # a list saying what it already showed, as it does when built
 
@@ -590,20 +611,33 @@ class SettingsTab(VerticalScroll, can_focus=True):
                 target = data
                 for part in parents:
                     target = target[part]
-                if target[leaf] == value:
-                    return None
+                before = dict(target)
                 target[leaf] = value
+                if where:
+                    if where.via.startswith("socks5:"):
+                        target.update(key_file="", jump="")
+                    if command:  # a whole command says all of it, what it leaves out too
+                        target.update(key_file=where.key_file, jump=where.jump)
+                if target == before:
+                    return None
                 return Profile.model_validate(data)
 
             self.prehole.store.update(self.slug, change)
         except ValidationError as error:
             field.say(f"not saved: {plain(error)}", style.ROSE)
+            self._reveal(field)
             return False
         except (ValueError, StoreError, OSError) as error:
             field.say(f"not saved: {error}", style.ROSE)
+            self._reveal(field)
             return False
         field.saved(value)
+        if where:  # the box may hold the whole command: show what was made of it
+            field.value = None
+            field.show(value)
         await self.prehole.supervisor.refresh()
+        if where:
+            self.refresh_view()
         field.say("✓ saved", style.TEAL)
         field.fading = self.set_timer(2.5, field.rest)
         return True
@@ -634,6 +668,7 @@ class SettingsTab(VerticalScroll, can_focus=True):
         if field := self._field_of(event.widget):
             self.last = field
             self._point(field, typing=field.is_text)
+            self._reveal(field)
 
     async def on_descendant_blur(self, event: events.DescendantBlur) -> None:
         if not (field := self._field_of(event.widget)):
@@ -642,6 +677,18 @@ class SettingsTab(VerticalScroll, can_focus=True):
             self._point(field, typing=False)
         if isinstance(event.widget, Input | TextArea):
             await self.apply(field)
+
+    def _reveal(self, field: Field) -> None:
+        """Scroll a field, its help too, clear of the line docked at the bottom."""
+
+        def scroll() -> None:
+            if not field.has_pseudo_class("focus-within") or not (where := self.query("#where")):
+                return
+            under = field.region.bottom - where.first().region.y
+            if under > 0:
+                self.scroll_relative(y=under, animate=False, force=True)
+
+        self.call_after_refresh(scroll)
 
     def _point(self, field: Field, *, typing: bool) -> None:
         """Say in the corner what the setting is called in the file, and where to read on."""

@@ -13,6 +13,7 @@ from aiohttp.abc import AbstractResolver, ResolveResult
 
 from prehole.profile import Backend
 from prehole.tls import client_context
+from prehole.tunnel.connector import Route, TunnelConnector
 
 _MAX_HEADER = 64 * 1024
 _MAX_HEADERS = 512
@@ -34,6 +35,11 @@ def is_loopback(host: str) -> bool:
 
 class UnsupportedProxyError(aiohttp.ClientConnectionError):
     """The configured proxy cannot be used, and going round it would be wrong."""
+
+
+def proxy_for_session(session: aiohttp.ClientSession, url: str) -> str | None:
+    """`proxy_for`, but none for a session that goes through a tunnel."""
+    return None if isinstance(session.connector, TunnelConnector) else proxy_for(url)
 
 
 def proxy_for(url: str) -> str | None:
@@ -83,10 +89,12 @@ class LoopbackResolver(AbstractResolver):
         await self._system.close()
 
 
-def _session(backend: Backend, **options: Any) -> aiohttp.ClientSession:
-    connector = aiohttp.TCPConnector(
-        ssl=client_context(backend), resolver=LoopbackResolver(), limit=0
-    )
+def _session(backend: Backend, route: Route | None = None, **options: Any) -> aiohttp.ClientSession:
+    context = client_context(backend)
+    if route is None:
+        connector = aiohttp.TCPConnector(ssl=context, resolver=LoopbackResolver(), limit=0)
+    else:  # loopback names then mean the far machine's
+        connector = TunnelConnector(route, ssl=context, limit=0)
     return aiohttp.ClientSession(
         connector=connector,
         cookie_jar=aiohttp.DummyCookieJar(),
@@ -98,16 +106,20 @@ def _session(backend: Backend, **options: Any) -> aiohttp.ClientSession:
     )
 
 
-def new_session(backend: Backend) -> aiohttp.ClientSession:
+def new_session(backend: Backend, route: Route | None = None) -> aiohttp.ClientSession:
     """A session that passes traffic through untouched. Give each request `proxy_for(url)`."""
+    connect = backend.connect_timeout
+    if route is not None:  # the tunnel gives up first, and can say why
+        connect = 2 * connect + 1
     return _session(
         backend,
+        route,
         auto_decompress=False,
         skip_auto_headers=_AUTO_HEADERS,
-        timeout=aiohttp.ClientTimeout(total=None, connect=backend.connect_timeout),
+        timeout=aiohttp.ClientTimeout(total=None, connect=connect),
     )
 
 
-def json_session(backend: Backend) -> aiohttp.ClientSession:
+def json_session(backend: Backend, route: Route | None = None) -> aiohttp.ClientSession:
     """A session for talking to identity providers."""
-    return _session(backend, timeout=aiohttp.ClientTimeout(total=20))
+    return _session(backend, route, timeout=aiohttp.ClientTimeout(total=20))

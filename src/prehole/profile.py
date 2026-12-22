@@ -21,6 +21,8 @@ from pydantic import (
     model_validator,
 )
 
+from prehole.via import parse_jumps, parse_via
+
 SCHEMA_VERSION = 1
 
 #: The browser login comes back to this port. P-R-E-H on a phone keypad. (Read it upside down.)
@@ -185,6 +187,44 @@ class Client(_Model):
     exec_env: dict[str, str] = Field(default_factory=dict)
 
 
+class Tunnel(_Model):
+    """Send requests from another machine, over ssh or through a SOCKS proxy."""
+
+    model_config = ConfigDict(extra="forbid", validate_assignment=True, hide_input_in_errors=True)
+
+    via: str = ""  # [user@]host[:port], a Host of ~/.ssh/config, or socks5://host:port
+    key_file: str = ""  # a private key to use besides the usual ones and the agent
+    jump: str = ""  # machines to go through first, like ssh -J, separated by commas
+    sign_in: bool = False  # token requests go through the tunnel too
+
+    @field_validator("via")
+    @classmethod
+    def _via(cls, value: str) -> str:
+        if value:
+            parse_via(value)
+        scheme, sep, rest = value.partition("://")
+        return scheme.lower() + sep + rest if sep else value
+
+    @field_validator("jump")
+    @classmethod
+    def _jump(cls, value: str) -> str:
+        parse_jumps(value)
+        return value
+
+    @field_validator("key_file")
+    @classmethod
+    def _key_file(cls, value: str) -> str:
+        if not value.isprintable():
+            raise ValueError("it cannot hold control characters")
+        return value
+
+    @model_validator(mode="after")
+    def _socks(self) -> Tunnel:
+        if self.via.startswith("socks5:") and (self.jump or self.key_file):
+            raise ValueError("a SOCKS proxy takes no jump host or ssh key")
+        return self
+
+
 class Profile(_Model):
     schema_version: int = Field(default=SCHEMA_VERSION, alias="schema")
     name: str = ""  # friendly; the host name when left out
@@ -199,6 +239,7 @@ class Profile(_Model):
     policy: Policy = Field(default_factory=Policy)
     backend: Backend = Field(default_factory=Backend)
     logging: Logging = Field(default_factory=Logging)
+    tunnel: Tunnel = Field(default_factory=Tunnel)
     client: Client = Field(default_factory=Client)
 
     model_config = ConfigDict(extra="forbid", validate_assignment=True, populate_by_name=True)

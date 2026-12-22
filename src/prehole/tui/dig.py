@@ -16,8 +16,9 @@ from textual.widgets import Input, Select, Static, TabbedContent, TabPane, Tabs,
 from prehole import style
 from prehole.engine.events import Event, EventKind, Exchange, Verdict
 from prehole.engine.server import ProxyServer, ProxyState
+from prehole.tui import tunnel
 from prehole.tui.base import DepthScreen, every
-from prehole.tui.card import backend_address, local_address, sparkline, token_line
+from prehole.tui.card import backend_address, local_address, show_hop, sparkline, token_line
 from prehole.tui.connect import ConnectTab
 from prehole.tui.lane import Lane
 from prehole.tui.rules import RulesTab
@@ -35,7 +36,7 @@ class Mouth(Vertical):
 
     DEFAULT_CSS = f"""
     Mouth {{
-        height: 4; border: round {style.RIM}; padding: 0 1; margin: 0;
+        height: auto; border: round {style.RIM}; padding: 0 1; margin: 0;
         border-title-color: {style.TEXT}; border-title-style: bold;
     }}
     Mouth Horizontal {{ height: 1; }}
@@ -43,7 +44,8 @@ class Mouth(Vertical):
     Mouth #remote {{ width: auto; max-width: 40%; padding-left: 1; text-wrap: nowrap;
         text-overflow: ellipsis; color: {style.MUTED}; }}
     Mouth #pulse {{ width: auto; }}
-    Mouth #standing {{ width: 1fr; text-align: right; text-wrap: nowrap;
+    Mouth #why {{ height: auto; display: none; }}
+    Mouth #standing {{ width: 1fr; padding-left: 2; text-align: right; text-wrap: nowrap;
         text-overflow: ellipsis; }}
     """
 
@@ -60,6 +62,7 @@ class Mouth(Vertical):
         with Horizontal():
             yield Static(id="pulse")
             yield Static(id="standing")
+        yield Static(id="why")
 
     def show(self, proxy: ProxyServer) -> None:
         profile = proxy.profile
@@ -76,6 +79,7 @@ class Mouth(Vertical):
         lane = self.query_one(Lane)
         if lane.open != running:
             lane.set_open(running)
+        show_hop(lane, proxy)
         self.query_one("#local", Static).update(Text(local_address(proxy)))
         self.query_one("#remote", Static).update(Text(clean(backend_address(profile.url))))
         pulse = sparkline(proxy.stats.per_second(_SPAN))
@@ -84,12 +88,19 @@ class Mouth(Vertical):
             pulse.append(f"  {style.human_ms(latency)}", style.MUTED)
         self.query_one("#pulse", Static).update(pulse)
         self.query_one("#standing", Static).update(self._standing(proxy))
+        # the whole of what stops a tunnel, on as many lines as it takes
+        stuck = tunnel.trouble(proxy) if proxy.state is ProxyState.RUNNING else None
+        why = self.query_one("#why", Static)
+        why.display = stuck is not None and not proxy.error
+        why.update(stuck or "")
 
     def _standing(self, proxy: ProxyServer) -> Text:
         if proxy.state is ProxyState.ERROR or proxy.error:
             return Text(f"✕ {clean(proxy.error)}", style.ROSE)
         if proxy.state is ProxyState.STOPPED:
             return Text("○ shut", style.MUTED)
+        if tunnel.trouble(proxy):
+            return Text()  # said in full on the line below
         line = token_line(proxy)
         # the card's keys are the surface's: down here those things live under 3
         if "press " in line.plain:
@@ -115,6 +126,7 @@ class Dig(DepthScreen):
         Binding("3", "tab('signin')", "backend credentials"),
         Binding("4", "tab('rules')", "rules"),
         Binding("5", "tab('settings')", "settings"),
+        Binding("T", "tunnel", "try the tunnel again"),
         Binding("escape", "climb", "climb up"),
     ]
     KEYS = [("1-5", "tabs"), ("escape", "climb up")]
@@ -203,6 +215,9 @@ class Dig(DepthScreen):
         if isinstance(self.focused, Tabs):
             return
         self.call_after_refresh(self._focus_tab)
+
+    def action_tunnel(self) -> None:
+        tunnel.poke(self.prehole, self.slug)
 
     def action_climb(self) -> None:
         focused = self.focused

@@ -154,7 +154,7 @@ async def test_single_sign_on_is_found(store):
 
 async def test_an_api_key(store, backend):
     async with wizard(store) as (app, pilot):
-        await pilot.press("down", "enter")  # "API key"
+        await pilot.press("down", "down", "enter")  # "API key"
         app.screen.query_one("#address", Input).value = backend.url
         await pilot.press("enter")
         await probed(app, pilot)

@@ -61,7 +61,10 @@ async def _sign_in_first(store: Store, slug: str, profile: Profile) -> None:
     def show(url: str) -> None:
         note(f"Sign in to carry on: {url}")
 
-    await login(slug, store, on_url=show)
+    from prehole.cli.ask import terminal_asker
+    from prehole.tunnel import TunnelPool
+
+    await login(slug, store, on_url=show, tunnels=TunnelPool(terminal_asker))
 
 
 def _summary(counts: Counter[str], verdicts: Counter[str]) -> str:
@@ -213,11 +216,21 @@ async def _exec(store: Store, slug: str, command: list[str], show: bool, quiet: 
     # a proxy of its own, so that commands run side by side never depend on each other
     supervisor = Supervisor(store, only=[slug], private=True)
     supervisor.bus.subscribe(watch)
+    if interactive():
+        from prehole.cli.ask import terminal_asker
+
+        supervisor.tunnels.asker = terminal_asker
     try:
         await supervisor.start()
         proxy = supervisor.proxies.get(slug)
         if proxy is None or proxy.state is not ProxyState.RUNNING:
             raise CliError(f"{slug} did not start: {proxy.error if proxy else 'see prehole ls'}")
+        if proxy.tunnel:  # so that the command's first request does not meet a question
+            status = await proxy.tunnel.ready()
+            if status.state.value != "open":
+                complain(f"the tunnel to {status.host} is not up: {status.detail}")
+        # the terminal is the command's now: what it types must not answer a tunnel
+        supervisor.tunnels.stop_asking()
         variables = client_env(store, slug, proxy.profile, proxy.url)
         code = await _run(command, _environment(variables, proxy.profile, command[0], proxy.url))
     finally:

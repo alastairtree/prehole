@@ -26,6 +26,7 @@ from prehole.store import StoreError, placeholders
 from prehole.tui.base import every
 from prehole.tui.dialogs import Confirm
 from prehole.tui.traffic import clean
+from prehole.tunnel import TunnelError
 
 if TYPE_CHECKING:
     from prehole.tui.app import PreholeApp
@@ -269,7 +270,7 @@ class SignInTab(VerticalScroll, can_focus=True):
         try:
             # telling it the backend refused the current token is how it is asked for a new one
             changed = await authenticator.rejected(await authenticator.headers())
-        except (SignInRequired, AuthError, StoreError, OSError) as error:
+        except (SignInRequired, AuthError, StoreError, TunnelError, OSError) as error:
             self.notify(clean(str(error)), markup=False, severity="warning")
         else:
             said = "token refreshed" if changed else "the token was refreshed just now"
@@ -284,8 +285,8 @@ class SignInTab(VerticalScroll, can_focus=True):
             if not yes:
                 return
             try:
-                await logout(self.slug, self.prehole.store)
-            except (StoreError, OSError) as error:
+                await logout(self.slug, self.prehole.store, self.prehole.supervisor.tunnels)
+            except (StoreError, TunnelError, OSError) as error:
                 self.notify(clean(str(error)), markup=False, severity="error")
                 return
             await self.prehole.supervisor.refresh()

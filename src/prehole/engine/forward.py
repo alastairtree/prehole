@@ -15,7 +15,8 @@ from multidict import CIMultiDict, CIMultiDictProxy
 
 from ..auth.base import Authenticator, SignInRequired
 from ..auth.oauth import ProviderUnavailable
-from ..net import UnsupportedProxyError, proxy_for
+from ..net import UnsupportedProxyError, proxy_for_session
+from ..tunnel import Lease, TunnelError
 from . import replies
 from .body import REPLAY_LIMIT, RequestBody
 from .events import Verdict
@@ -63,6 +64,8 @@ class Forwarder:
     target: str
     scheme: str  # of the local listener
     body: RequestBody | None = None  # when the body had to be read before letting it through
+    tunnel: Lease | None = None
+    mark: int = 0  # the tunnel's, when the request set off
 
     async def run(self) -> web.StreamResponse:
         body = self.body
@@ -92,10 +95,12 @@ class Forwarder:
             headers=signed.headers,
             data=None if body is None else body.stream(),
             allow_redirects=False,
-            proxy=proxy_for(self.config.profile.url),
+            proxy=proxy_for_session(self.session, self.config.profile.url),
         )
 
     async def _exchange(self, body: RequestBody | None) -> web.StreamResponse:
+        if self.tunnel is not None:
+            self.mark = self.tunnel.mark()
         signed = await self._sign()
         self.tracked.ex.backend_url = shown_url(self.config, self.target, self.tracked)
         open_responses: list[aiohttp.ClientResponse] = []
@@ -179,6 +184,9 @@ class Forwarder:
         return _upstream(response)
 
     def _unreachable(self, error: Exception) -> web.Response:
+        if lost := tunnel_trouble(error, self.tunnel, self.mark):
+            self.tracked.note(lost.message, Verdict.ERROR)
+            return replies.error(502, lost.code, lost.message)
         if isinstance(error, TimeoutError):
             self.tracked.note("timed out connecting to the backend", Verdict.ERROR)
             return replies.error(504, "backend_timeout", "Timed out connecting to the backend")
@@ -213,7 +221,10 @@ class Forwarder:
             await self._pump(upstream.chunks, transform, response.write)
             await response.write_eof()
         except _BackendBroke as broke:
-            self.tracked.note(f"the backend broke off: {broke}", Verdict.ERROR)
+            why = f"the backend broke off: {broke}"
+            if self.tunnel is not None and self.tunnel.broke_since(self.mark):
+                why = f"the ssh tunnel to {self.tunnel.status.host} broke"
+            self.tracked.note(why, Verdict.ERROR)
             self._cut()
         except ConnectionError:
             self.tracked.note("client disconnected")
@@ -290,6 +301,17 @@ def _replayed(
                 yield chunk
 
     return Upstream(refused.status, refused.reason, refused.headers, chunks())
+
+
+def tunnel_trouble(error: Exception, tunnel: Lease | None, mark: int) -> TunnelError | None:
+    """The error as the tunnel's, when it is."""
+    if tunnel is None:
+        return None
+    if isinstance(error, TunnelError):
+        return error
+    if tunnel.broke_since(mark):
+        return TunnelError(f"the ssh tunnel to {tunnel.status.host} broke")
+    return None
 
 
 def describe(error: Exception) -> str:

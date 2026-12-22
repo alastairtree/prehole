@@ -8,6 +8,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Generic, TypeVar, cast
 
+from rich.style import Style
 from rich.text import Text
 from textual import events, on, work
 from textual.app import ComposeResult
@@ -28,6 +29,7 @@ from prehole.profile import Profile
 from prehole.secrets import Secrets, Token
 from prehole.store import MAX_IMPORT_BYTES, SHARE_PREFIX, StoreError, import_warnings
 from prehole.tui.traffic import clean
+from prehole.tunnel import TunnelError
 
 if TYPE_CHECKING:
     from prehole.tui.app import PreholeApp
@@ -246,19 +248,25 @@ class SignIn(Dialog[bool]):
         store = self.prehole.store
         try:
             profile = store.load(self.slug)
+            tunnels = self.prehole.supervisor.tunnels
+            if profile.tunnel.via and profile.tunnel.sign_in:
+                said = f"asking through {clean(profile.tunnel.via)}…"
+                self.query_one("#status", Static).update(muted(said))
             if profile.oauth and profile.oauth.flow == "client_credentials":
-                await login(self.slug, store)
+                await login(self.slug, store, tunnels=tunnels)
             else:
                 from prehole.tui.app import browse
 
                 # shorter than the flow waits to hear whether it opened
                 opener = self._open_browser or partial(browse, wait=0.8)
-                async with LoginFlow(self.slug, store, open_browser=opener) as flow:
+                async with LoginFlow(
+                    self.slug, store, open_browser=opener, tunnels=tunnels
+                ) as flow:
                     self._flow = flow
                     self._show_address(flow)
                     token = await flow.wait()
                 await self._save(token)
-        except (AuthError, StoreError, OSError) as error:
+        except (AuthError, StoreError, TunnelError, OSError) as error:
             self._fail(str(error))
             return
         finally:
@@ -283,8 +291,10 @@ class SignIn(Dialog[bool]):
         self.query_one("#status", Static).update(
             Text.assemble(("◌ ", style.GOLD), f"waiting for you: {said}")
         )
-        address = Text(clean(self.url), style.MUTED, overflow="ellipsis")
+        # cut short, so it must not look like an address to the terminal: it is a link to all of it
+        address = Text(clean(self.url).partition("://")[2])
         address.truncate(180, overflow="ellipsis")
+        address.stylize(Style(color=style.MUTED, link=self.url))
         self.query_one("#address", Static).update(address)
         self.query_one("#waiting").display = True
 

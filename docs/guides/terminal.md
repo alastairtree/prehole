@@ -35,7 +35,8 @@ When every proxy is shut, a board covers the hole:
 | ++c++ | copy the settings a tool needs |
 | ++l++ | sign in |
 | ++n++, ++d++ | new proxy, or a duplicate of this one |
-| ++e++, ++s++ | its settings, or a file to share, without secrets |
+| ++e++ | its settings |
+| ++s++ | a link to [share it](sharing.md), without secrets |
 | ++delete++ | fill the hole in: remove the proxy |
 | ++shift+d++ | open these docs |
 
@@ -65,7 +66,7 @@ to try, and the same in one go with `prehole exec`.
 
 ++t++ switches between the recipe's own tool (`gh`, `prefect`, ...) and general `PREHOLE_` variables with `curl`. ++o++ switches
 the shell: PowerShell, bash / zsh, fish or a `.env` file. Prehole on Windows and the shell in WSL? See
-[Windows, WSL and containers](wsl-and-containers.md).
+[Running prehole on Windows with WSL and containers](wsl-and-containers.md).
 
 ## One request
 

@@ -20,6 +20,7 @@ from prehole.cli.common import (
     UsageError,
     complain,
     emit,
+    interactive,
     local_url,
     note,
     open_store,
@@ -86,6 +87,14 @@ def _banner(proxy: ProxyServer, err: bool) -> None:
         ),
         err=err,
     )
+    if status := proxy.tunnel_status():
+        opened = status.state.value == "open"
+        glyph = (style.RUNNING, style.TEAL) if opened else (style.OFF, style.GOLD)
+        took = "" if status.latency_ms is None else f"  {style.human_ms(status.latency_ms)}"
+        why = f"  {status.detail}" if status.detail else ""
+        state = status.state.value.replace("_", " ")
+        line = f" via {status.host}  {state}{took}{why}"
+        emit(styled("    ", glyph, (printable(line), style.MUTED)), err=err)
     emit(
         styled(
             "    ",
@@ -99,6 +108,17 @@ def _banner(proxy: ProxyServer, err: bool) -> None:
     if proxy.authenticator.status().state.value == "sign-in":
         text = f"{style.NEEDS_SIGN_IN} not signed in: prehole login {proxy.slug}"
         emit(styled("    ", (text, style.GOLD)), err=err)
+
+
+async def _unless(stop: asyncio.Event, waits: list) -> None:
+    """Await them all, unless Ctrl-C comes first."""
+    if not waits:
+        return
+    both = [asyncio.ensure_future(asyncio.gather(*waits)), asyncio.ensure_future(stop.wait())]
+    _, pending = await asyncio.wait(both, return_when=asyncio.FIRST_COMPLETED)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def _up(store: Store, only: list[str] | None, quiet: bool, as_json: bool) -> None:
@@ -115,6 +135,10 @@ async def _up(store: Store, only: list[str] | None, quiet: bool, as_json: bool) 
             signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
 
     supervisor = Supervisor(store, only=only)
+    if interactive():
+        from prehole.cli.ask import terminal_asker
+
+        supervisor.tunnels.asker = terminal_asker
 
     def show(event: Event) -> None:
         if event.kind is EventKind.FINISHED and event.exchange and not quiet:
@@ -135,6 +159,11 @@ async def _up(store: Store, only: list[str] | None, quiet: bool, as_json: bool) 
             complain(entry.error)
         if not up_:
             raise CliError("nothing to run: see prehole ls")
+        if interactive():  # ask what there is to ask before the banners
+            tunnelled = [p.tunnel.ready() for p in up_ if p.tunnel]
+            await _unless(stop, tunnelled)
+            if stop.is_set():
+                return
         for proxy in up_:
             _banner(proxy, err=as_json)
         note("Ctrl-C to stop.")

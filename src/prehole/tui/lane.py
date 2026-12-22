@@ -15,8 +15,18 @@ from rich.style import Style
 from textual.strip import Strip
 from textual.widget import Widget
 
-from prehole.style import AMBER, MUTED, RIM, ROSE
+from prehole.style import AMBER, GOLD, MUTED, RIM, ROSE, TEXT
 from prehole.tui.base import every
+from prehole.tunnel import TunnelState
+
+# how the far end of a tunnel is drawn: its mark and colour
+_FAR = {
+    TunnelState.OPEN: ("◉", AMBER),
+    TunnelState.CONNECTING: ("◌", GOLD),
+    TunnelState.BROKEN: ("✕", GOLD),
+    TunnelState.NEEDS_YOU: ("◌", ROSE),
+    TunnelState.CLOSED: ("○", MUTED),
+}
 
 
 class _Leg(Enum):
@@ -47,6 +57,8 @@ class Lane(Widget):
         super().__init__(id=id)
         self.open = open
         self.motion = motion
+        self.hop = ""  # the machine at the far end of a tunnel, shown in the hole
+        self.far = TunnelState.CLOSED
         self._runners: deque[_Runner] = deque(maxlen=self.MAX_RUNNERS)
 
     def on_mount(self) -> None:
@@ -58,6 +70,20 @@ class Lane(Widget):
         if not on:
             self._runners.clear()
             self.refresh()
+
+    def set_hop(self, host: str, state: TunnelState = TunnelState.CLOSED) -> None:
+        if (host, state) != (self.hop, self.far):
+            self.hop, self.far = host, state
+            self.refresh()
+
+    def _mouth(self, width: int) -> tuple[str, str]:
+        """The hole as drawn, and the colour of its lip."""
+        if not self.hop:
+            return ("(◉)", AMBER) if self.open else ("(○)", MUTED)
+        glyph, colour = _FAR[self.far if self.open else TunnelState.CLOSED]
+        room = width - 8  # some track must show each side
+        name = self.hop if len(self.hop) <= room else f"{self.hop[: max(0, room - 1)]}…"
+        return (f"({glyph} {name})" if room >= 2 else f"({glyph})"), colour
 
     def set_open(self, open: bool) -> None:
         self.open = open
@@ -82,7 +108,11 @@ class Lane(Widget):
             if runner.leg is _Leg.BACK:
                 runner.at -= step
                 continue
-            wall = 0.47 if runner.refused else 1.0
+            wall = 1.0
+            if runner.refused:  # just short of the hole, however wide it is
+                width = max(2, self.size.width)
+                edge = width // 2 - len(self._mouth(width)[0]) // 2 - 1
+                wall = min(0.47, max(0.0, edge / (width - 1))) if width > 2 else 0.47
             runner.at = min(wall, runner.at + step)
             if runner.at < wall:
                 continue
@@ -105,6 +135,9 @@ class Lane(Widget):
         width = self.size.width
         track = Style(color=RIM)
         cells: list[tuple[str, Style]] = [("╌" if self.open else " ", track)] * width
+        if self.hop and self.far is not TunnelState.OPEN:
+            # there is no way on from here yet
+            cells[width // 2 :] = [(" ", track)] * (width - width // 2)
         for runner in self._runners:
             if runner.at < 0:
                 continue
@@ -115,11 +148,12 @@ class Lane(Widget):
                 moving = runner.leg is not _Leg.WAITING
                 if 0 <= position < width and (moving or offset == 0):
                     cells[position] = (glyph, Style(color=runner.colour, dim=offset > 0))
-        middle = width // 2
         if width >= 7:
-            glyphs = "(◉)" if self.open else "(○)"
-            lip = Style(color=AMBER if self.open else MUTED, bold=self.open)
+            glyphs, colour = self._mouth(width)
+            lip = Style(color=colour, bold=self.open)
+            start = width // 2 - len(glyphs) // 2
             for offset, glyph in enumerate(glyphs):
-                cells[middle - 1 + offset] = (glyph, lip)
+                named = self.hop and 3 <= offset < len(glyphs) - 1
+                cells[start + offset] = (glyph, Style(color=TEXT) if named else lip)
         strip = Strip([Segment(text, style) for text, style in cells], width)
         return strip.apply_style(self.rich_style)  # our background, not the terminal's

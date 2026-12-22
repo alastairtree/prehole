@@ -72,7 +72,7 @@ the whole card border title carries `⊘`. Writes allowed is not badged.
 
 Keys: `enter` dig in, `space` open/shut, `n` new, `l` sign in (or, when a key is missing, go and
 give it; not shown when there is neither), `c` connect (copy env), `r`
-read-only on/off, `d` duplicate, `e` edit settings, `s` share, `delete` fill in (remove, asks).
+read-only on/off, `T` try the tunnel (it takes `r`'s place in the key bar while one is stuck), `d` duplicate, `e` edit settings, `s` share, `delete` fill in (remove, asks).
 
 **First start** (no profiles): the big hole fades in, one sentence of what prehole is for, and
 `enter` starts the wizard. No empty tables, ever.
@@ -116,6 +116,20 @@ and `enter` opens it. Sensible defaults everywhere, so `enter` all the way throu
   `docs ↗`; the bottom right corner names the file key of the setting you are on, and `k` (`f1`
   while typing) or a click opens it in `docs/reference/configuration.md`, where every setting has
   an anchor and its label here (`tests/test_docs.py` holds the two together).
+
+**Tunnels** (`tui/tunnel.py`): a proxy that sends from another machine has that machine in its
+hole, `╌╌(◉ bastion)╌╌`: amber open, gold connecting or retrying (`✕`), rose when it needs a person.
+Until it is open the track beyond the hole is blank. A SOCKS tunnel is `socks:1080`, as the machine
+beyond it is unknown. The card's third line and the dig's header say why, wrapped over as many lines
+as it takes: a reason is never cut off. `T` tries again, which asks again; if the attempt fails with
+nothing to ask, a small dialog shows all of it. Questions (host key with "not now" focused, password,
+passphrase, one-time code) are dialogs over whatever is open, one at a time, gone if the tunnel is;
+nothing typed is shown unless the server says it may be. A question is never under another screen:
+opening one answers it "not now" (`PreholeApp.push_screen`). It waits while a field is being typed
+in (until `enter`, `tab`, `esc` or 1.5 s), and ignores `enter` for its first 0.4 s. The wizard's *where* step has an optional
+"reached from" box, taken up on `enter` or on leaving it, never while typing. In settings the group
+"send from another machine" takes a pasted ssh command, and shows the state, "test it" and, when
+it is stuck, "try again".
 
 **Request** (one exchange): request and response side by side (stacked when narrow): headers,
 body pretty printed and highlighted (JSON), timing. Keys: `y` copy as curl (through the proxy,

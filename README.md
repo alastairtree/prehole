@@ -17,19 +17,23 @@ fresh, and passes the request on. The tool never sees a credential worth stealin
 uv tool install prehole
 ```
 
-Then run `prehole` and follow the hole down, or do the same in three lines:
+Then run `prehole` and follow the hole down. Or, for an API behind your company's single sign-on that an AI agent may
+read but not change, three lines:
 
-```console
-$ prehole add https://platform.example.org/pipelines --recipe prefect --name prefect
-$ prehole login prefect
-$ prehole exec prefect -- prefect work-pool ls
+```bash
+prehole add https://api.example.com --recipe oidc --name reports --read-only
+prehole login reports
+prehole exec reports -- claude "What changed in this week's report?"
 ```
+
+You sign in once, with your browser. The agent gets a local address and a throwaway password. `GET` goes through, `DELETE`
+never leaves your machine, and you can watch every call.
 
 ## What it is good for
 
-- **Tools that cannot do OAuth.** Prehole does the browser sign-in once and renews tokens before
-  they expire. That is how the stock
-  [Prefect CLI works behind single sign-on](https://alastairtree.github.io/prehole/guides/prefect/).
+- **APIs behind single sign-on.** Prehole signs in with OpenID Connect (Keycloak, Entra ID, Okta, ...) and renews tokens
+  before they expire, for [tools that cannot do that themselves](https://alastairtree.github.io/prehole/guides/single-sign-on/).
+- **AI agents you half trust.** [Give one an address instead of a key](https://alastairtree.github.io/prehole/guides/ai-agents/), read-only.
 - **Seeing what a tool really does.** Every call of a CLI, an SDK or an AI agent, live or afterwards,
   in formats other tools read (combined log format, HAR).
 - **Saying no.** Read-only with one switch, allow and deny lists by path. A refused request never
@@ -40,7 +44,16 @@ $ prehole exec prefect -- prefect work-pool ls
 Runs on Linux, macOS and Windows, with Python 3.11 to 3.15, and serves
 [WSL and dev containers](https://alastairtree.github.io/prehole/guides/wsl-and-containers/) from one place.
 
-Each backend is one small TOML file without secrets, so you can send it to a friend.
+## More of it
+
+- **[GitHub, OpenAI, Anthropic](https://alastairtree.github.io/prehole/guides/tools/).** Recipes for their CLIs and SDKs, `gh`
+  included: `prehole exec github -- gh pr list -R cli/cli`.
+- **[Share a proxy](https://alastairtree.github.io/prehole/guides/sharing/).** A link holds the address, the sign-in and the rules,
+  and none of your secrets. Your friend has it working in a minute, signed in as themselves.
+- **[Through an ssh tunnel](https://alastairtree.github.io/prehole/guides/ssh-tunnel/).** Send requests from another machine:
+  `--via me@server`.
+- **[Prefect behind single sign-on](https://alastairtree.github.io/prehole/guides/prefect/).** The stock Prefect CLI, which can only
+  send a fixed password, against a server that wants a fresh token.
 
 ## Developing
 

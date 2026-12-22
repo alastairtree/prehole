@@ -12,17 +12,51 @@ from prehole.cli.auth import encode_basic
 from prehole.cli.common import CliError, note, printable
 
 if TYPE_CHECKING:
-    from prehole.profile import Profile
+    from prehole.auth.discovery import ProbeResult
+    from prehole.profile import Profile, Tunnel
     from prehole.recipes import Recipe
 
 
-def have_a_look(url: str, insecure: bool, ask: bool) -> tuple[bool, str, str]:
+async def _look_from_there(
+    url: str, insecure: bool, ask: bool, tunnel: Tunnel, kept: dict[str, str]
+) -> ProbeResult | None:
+    """`probe` through the tunnel; None, having said why, when it does not open."""
+    from prehole.auth.discovery import probe
+    from prehole.cli.ask import terminal_asker
+    from prehole.paths import Home
+    from prehole.profile import Backend
+    from prehole.tunnel import TunnelPool, TunnelState
+
+    pool = TunnelPool(terminal_asker if ask else None)
+    lease = pool.lease(
+        tunnel, Home.default(), slug="NAME", secrets=lambda: kept, save=kept.__setitem__
+    )
+    try:
+        status = await lease.ready()
+        if status.state is not TunnelState.OPEN:
+            why = printable(lease.tunnel.status.detail)
+            note(f"The tunnel is not up: {why}. Adding it anyway: try prehole tunnel.")
+            return None
+        return await probe(url, Backend(verify_tls=not insecure), lease)
+    finally:
+        await pool.close()
+
+
+def have_a_look(
+    url: str, insecure: bool, ask: bool, tunnel: Tunnel | None, kept: dict[str, str]
+) -> tuple[bool, str, str]:
     """Look at the API; returns (skip the TLS check, issuer found, how it wants sign-in)."""
     from prehole.auth.discovery import probe
     from prehole.profile import Backend
 
     note("Having a look at it...")
-    result = asyncio.run(probe(url, Backend(verify_tls=not insecure)))
+    if tunnel is None:
+        result = asyncio.run(probe(url, Backend(verify_tls=not insecure)))
+    else:
+        found = asyncio.run(_look_from_there(url, insecure, ask, tunnel, kept))
+        if found is None:
+            return insecure, "", ""
+        result = found
     if not result.reachable:
         note(f"Could not reach it ({printable(result.detail)}). Adding it anyway.")
         return insecure, "", ""
