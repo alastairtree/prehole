@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from large import same
 
-from prehole.clipboard import SystemClipboard, Tool, tools
+from prehole.clipboard import SystemClipboard, Tool, powershell, tools
 
 UNIX = pytest.mark.skipif(sys.platform == "win32", reason="the fake programs are shell scripts")
 
@@ -28,7 +28,7 @@ def fake(folder: Path, name: str, script: str = 'cat > "$OUT/{name}"') -> Path:
 
 @pytest.fixture
 def programs(tmp_path) -> Path:
-    for name in ("pbcopy", "wl-copy", "xclip", "xsel", "clip.exe"):
+    for name in ("pbcopy", "wl-copy", "xclip", "xsel", "clip.exe", "powershell.exe"):
         fake(tmp_path, name)
     return tmp_path
 
@@ -54,9 +54,12 @@ def test_each_system_has_its_own(programs):
 def test_wsl_goes_to_windows_before_its_own_display(programs):
     shown = environ(programs, WAYLAND_DISPLAY="w", DISPLAY=":0")
     first = tools(shown, "linux", "5.15.1-microsoft-standard-WSL2")[0]
-    assert Path(first.argv[0]).name == "clip.exe" and first.windows
+    assert Path(first.argv[0]).name == "clip.exe" and first.clip
     named = {**shown, "WSL_DISTRO_NAME": "Ubuntu"}
-    assert names(tools(named, "linux", "6.1"))[0] == "clip.exe"
+    assert names(tools(named, "linux", "6.1"))[:2] == ["clip.exe", "powershell.exe"]
+    wsl = SystemClipboard(named, "linux", "6.1")
+    assert wsl.put("plain") and (programs / "clip.exe").read_bytes() == "plain".encode("utf-16-le")
+    assert wsl.put("中é") and (programs / "powershell.exe").read_text("utf-8") == "中é"
 
 
 @UNIX
@@ -67,17 +70,10 @@ def test_over_ssh_only_the_terminal_reaches_the_right_one(programs, name):
         assert tools(far, system, "microsoft") == []
 
 
-def test_windows_has_clip_exe_in_system32(tmp_path):
-    clip = tmp_path / "System32" / "clip.exe"
-    assert tools({"SystemRoot": str(tmp_path)}, "win32", "11") == []
-    clip.parent.mkdir()
-    clip.touch()
-    assert tools({"SystemRoot": str(tmp_path)}, "win32", "11") == [Tool((str(clip),), windows=True)]
-
-
-def test_clip_exe_is_given_utf_16_with_a_mark():
-    assert Tool(("x",), windows=True).encode("é😀") == b"\xff\xfe" + "é😀".encode("utf-16-le")
-    assert Tool(("x",)).encode("é") == "é".encode()
+def test_windows_needs_no_program():
+    here = SystemClipboard({}, "win32", "11")
+    assert here.tools() == [] and here.reachable
+    assert not SystemClipboard({"SSH_CONNECTION": "1"}, "win32", "11").reachable
 
 
 def test_the_text_goes_in_on_stdin(tmp_path):
@@ -144,9 +140,22 @@ def test_a_program_that_stays_behind_holding_the_pipes_is_not_waited_for(program
 )
 def test_the_real_clipboard_gives_back_what_it_was_given():
     # one test, as there is one clipboard for all that run at the same time
-    for text in ("a", "é😀 “quoted”\nsecond line\n", "x" * 3_000_000):
-        assert SystemClipboard().put(text)
-        assert same(read_clipboard().replace("\r\n", "\n"), text)
+    here = SystemClipboard()
+    plain = ("a", "Bush hid the facts", '{"a": 1}\n', "x" * 3_000_000)
+    others = ("é", "中文字符测试", "é😀 “quoted”\nsecond line\n", "中文 ok\n" * 300_000)
+    for text in plain + others:
+        assert here.put(text)
+        assert same(read_clipboard(), text)
+    if sys.platform != "win32":
+        return
+    # what WSL uses, as near to it as there is
+    system = Path(os.environ["SYSTEMROOT"]) / "System32"
+    clip = Tool((str(system / "clip.exe"),), clip=True)
+    shell = powershell(str(system / "WindowsPowerShell" / "v1.0" / "powershell.exe"))
+    for tool, text in [(clip, t) for t in plain] + [(shell, t) for t in plain + others]:
+        assert SystemClipboard(timeout=60).put(text, [tool])
+        assert same(read_clipboard().replace("\r\n", "\n"), text), (tool.argv[0], text[:20])
+    assert not clip.takes("é")
 
 
 def read_clipboard() -> str:

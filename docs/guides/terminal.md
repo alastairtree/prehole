@@ -110,8 +110,8 @@ the backend sent it.
 
 The bytes screen (++b++) takes ++c++, ++shift+c++ and ++s++ as well.
 
-Copying uses the system's own clipboard (`clip.exe` on Windows and in WSL, `pbcopy`, `wl-copy`,
-`xclip` or `xsel`), so size is no trouble. Over ssh, and where there is none of these, the terminal
+Copying uses the system's own clipboard, so size is no trouble: that of Windows, also from WSL, or
+what `pbcopy`, `wl-copy`, `xclip` or `xsel` reach. Over ssh, and where there is none of these, the terminal
 is asked to copy instead. Some terminals refuse large texts or ignore the request: macOS Terminal is
 one. Then save it with ++s++, on the machine prehole runs on.
 

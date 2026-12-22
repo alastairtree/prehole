@@ -8,6 +8,7 @@ which only the terminal reaches.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import os
 import platform
 import shutil
@@ -16,10 +17,20 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
+from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
 
-TIMEOUT = 5.0
+TIMEOUT = 10.0  # for PowerShell to start from WSL, the first time
+
+# text comes in as UTF-8, whatever the console is set to; exact, and there after it ends
+_POWERSHELL = (
+    "$ErrorActionPreference = 'Stop';"
+    "$in = [Console]::OpenStandardInput();"
+    "$text = (New-Object IO.StreamReader($in, (New-Object Text.UTF8Encoding $false))).ReadToEnd();"
+    "Add-Type -AssemblyName System.Windows.Forms;"
+    "[Windows.Forms.Clipboard]::SetText($text, 'UnicodeText')"
+)
 
 
 @dataclass(frozen=True)
@@ -27,13 +38,24 @@ class Tool:
     """A program that reads stdin into the clipboard."""
 
     argv: tuple[str, ...]
-    windows: bool = False  # clip.exe reads UTF-16 with a mark, the others UTF-8
+    # clip.exe guesses at what it is given. It is right about ASCII in UTF-16; it garbles some of
+    # the rest, and with a mark to tell it leaves that mark in the clipboard.
+    clip: bool = False
     env: Mapping[str, str] = field(default_factory=dict)
 
+    def takes(self, text: str) -> bool:
+        return not self.clip or text.isascii()
+
     def encode(self, text: str) -> bytes:
-        if self.windows:
-            return b"\xff\xfe" + text.encode("utf-16-le", "replace")
-        return text.encode("utf-8", "replace")
+        return text.encode("utf-16-le" if self.clip else "utf-8", "replace")
+
+
+def powershell(program: str) -> Tool:
+    return Tool((program, "-NoProfile", "-NonInteractive", "-STA", "-Command", _POWERSHELL))
+
+
+def is_remote(environ: Mapping[str, str]) -> bool:
+    return bool(environ.get("SSH_CONNECTION") or environ.get("SSH_TTY"))
 
 
 def is_wsl(environ: Mapping[str, str], release: str) -> bool:
@@ -41,33 +63,79 @@ def is_wsl(environ: Mapping[str, str], release: str) -> bool:
 
 
 def tools(environ: Mapping[str, str], system: str, release: str) -> list[Tool]:
-    """What to try, best first; none where only the terminal can reach the right clipboard."""
-    if environ.get("SSH_CONNECTION") or environ.get("SSH_TTY"):
+    """The programs to try, best first; none where only the terminal reaches the right clipboard."""
+    if is_remote(environ) or system == "win32":
         return []
     path = environ.get("PATH", "")
 
-    def found(name: str, *more: str, **how: bool | dict[str, str]) -> list[Tool]:
+    def found(name: str, *more: str, env: dict[str, str] | None = None) -> list[Tool]:
         where = shutil.which(name, path=path)
-        return [Tool((where, *more), **how)] if where else []  # ty: ignore[invalid-argument-type]
+        return [Tool((where, *more), env=env or {})] if where else []
 
-    if system == "win32":
-        clip = Path(environ.get("SYSTEMROOT") or environ.get("SystemRoot") or r"C:\Windows")
-        clip = clip / "System32" / "clip.exe"
-        return [Tool((str(clip),), windows=True)] if clip.is_file() else []
+    def of_windows(name: str, folder: str) -> str | None:
+        mounted = Path("/mnt/c/Windows/System32") / folder / name  # PATH may leave Windows out
+        return shutil.which(name, path=path) or (str(mounted) if mounted.is_file() else None)
+
     if system == "darwin":
         return found("pbcopy", env={"LC_CTYPE": "UTF-8", "LC_ALL": ""})
     out: list[Tool] = []
     if is_wsl(environ, release):  # first: WSLg sets DISPLAY and WAYLAND_DISPLAY too
-        out += found("clip.exe", windows=True)
-        mounted = Path("/mnt/c/Windows/System32/clip.exe")
-        if not out and mounted.is_file():
-            out.append(Tool((str(mounted),), windows=True))
+        if clip := of_windows("clip.exe", ""):
+            out.append(Tool((clip,), clip=True))
+        if shell := of_windows("powershell.exe", "WindowsPowerShell/v1.0"):
+            out.append(powershell(shell))
     if environ.get("WAYLAND_DISPLAY"):
         out += found("wl-copy")
     if environ.get("DISPLAY"):
         out += found("xclip", "-selection", "clipboard")
         out += found("xsel", "-bi")
     return out
+
+
+def _put_on_windows(text: str, until: float) -> bool:
+    """Hand the text to Windows itself, which unlike clip.exe takes it exactly as it is."""
+    if sys.platform != "win32":
+        return False
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer, number = ctypes.c_void_p, ctypes.c_int
+    user.CreateWindowExW.argtypes = [
+        *(wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD),
+        *(number, number, number, number, pointer, pointer, pointer, pointer),
+    ]
+    user.CreateWindowExW.restype = pointer
+    user.DestroyWindow.argtypes = user.OpenClipboard.argtypes = [pointer]
+    user.SetClipboardData.argtypes = [wintypes.UINT, pointer]
+    user.SetClipboardData.restype = pointer
+    kernel.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel.GlobalAlloc.restype = kernel.GlobalLock.restype = pointer
+    kernel.GlobalLock.argtypes = kernel.GlobalUnlock.argtypes = [pointer]
+    kernel.GlobalFree.argtypes = [pointer]
+
+    data = text.encode("utf-16-le", "replace") + b"\0\0"
+    unicode_text, moveable = 13, 2
+    # what is put there must have an owner, and a window is what can be one
+    window = user.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, None, None, None, None)
+    try:
+        while not user.OpenClipboard(window):  # another program has it open, for a moment
+            if time.monotonic() > until:
+                return False
+            time.sleep(0.01)
+        try:
+            memory = kernel.GlobalAlloc(moveable, len(data))
+            if not memory:
+                return False
+            ctypes.memmove(kernel.GlobalLock(memory), data, len(data))
+            kernel.GlobalUnlock(memory)
+            if user.EmptyClipboard() and user.SetClipboardData(unicode_text, memory):
+                return True  # and the memory is the system's now
+            kernel.GlobalFree(memory)
+            return False
+        finally:
+            user.CloseClipboard()
+    finally:
+        if window:
+            user.DestroyWindow(window)
 
 
 class SystemClipboard:
@@ -90,14 +158,25 @@ class SystemClipboard:
     def tools(self) -> list[Tool]:
         return tools(self.environ, self.system, self.release)
 
+    @property
+    def native(self) -> bool:
+        """Windows, where no program is needed."""
+        return self.system == "win32" and not is_remote(self.environ)
+
+    @property
+    def reachable(self) -> bool:
+        return self.native or bool(self.tools())
+
     def put(self, text: str, choices: list[Tool] | None = None) -> bool:
         """Hand the text to the first that takes it. Blocks. By stdin, never as an argument."""
         until = time.monotonic() + self.timeout
+        if choices is None and self.native:
+            return _put_on_windows(text, until)
         for tool in self.tools() if choices is None else choices:
             left = until - time.monotonic()
             if self._closed or left <= 0:
                 break
-            if self._give(tool, text, left):
+            if tool.takes(text) and self._give(tool, text, left):
                 return True
         return False
 

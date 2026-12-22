@@ -280,7 +280,7 @@ class PreholeApp(App[None]):
         self._clipboard = text  # at once, whatever becomes of the rest
         self._copies += 1
         system = self.system_clipboard
-        if system is None or not system.tools():
+        if system is None or not system.reachable:
             self._ask_the_terminal(text)
             if told:
                 told(False)
