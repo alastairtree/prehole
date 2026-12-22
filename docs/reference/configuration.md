@@ -152,6 +152,7 @@ The **variables for tools** group.
 | Key | Default | In the UI | |
 | --- | --- | --- | --- |
 | `env`{ #client-env } |  | extra variables | Variables that `prehole env` and `prehole exec` set, besides `PREHOLE_URL` and the local credentials. In the UI, one `NAME=value` per line |
+| `exec_env`{ #client-exec-env } |  | only for exec | More variables, only for the command that `prehole exec` runs. For those that would upset other tools in a whole shell, such as `HTTP_PROXY` |
 
 Values may use `{url}`, `{host}`, `{port}`, `{user}`, `{password}` and `{key}`, which become this
 proxy's address and local credentials.
@@ -160,6 +161,10 @@ proxy's address and local credentials.
 [client.env]
 REPORTS_URL = "{url}"
 ```
+
+A [recipe](../guides/tools.md) brings variables of its own, such as `GITHUB_API_URL`. They are not in the file, so
+they stay up to date with prehole. A value here replaces the recipe's one, and an empty one (`GITHUB_API_URL = ""`)
+leaves it out. `prehole show NAME` lists them all.
 
 ## Sharing
 

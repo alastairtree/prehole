@@ -26,6 +26,11 @@ class RequestBody:
         self.error = ""  # the client's side of the upload failed
 
     @property
+    def kept(self) -> bytes:
+        """The body so far: all of it once `complete()` has said True."""
+        return b"".join(self._kept)
+
+    @property
     def untouched(self) -> bool:
         return self.continue_due
 

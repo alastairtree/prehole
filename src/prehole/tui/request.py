@@ -715,7 +715,9 @@ class Request(DepthScreen):
             policy = self.prehole.store.load(self.slug).policy
             rule = rule_for(method, path)
             now = PolicyEngine(policy).decide(method, path, headers)
-            if allow == now.allowed and (allow or now.rule):
+            # a GraphQL query goes through although the path alone says no
+            allowed = self.shot.verdict != "denied" if now.graphql else now.allowed
+            if allow == allowed and (allow or now.rule):
                 self._say(f"these are already {'allowed' if allow else 'refused'}")
                 return
             if allow:

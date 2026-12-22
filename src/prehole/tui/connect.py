@@ -6,50 +6,143 @@ import re
 from typing import TYPE_CHECKING, ClassVar, cast
 
 from rich.text import Text
+from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import VerticalScroll
+from textual.containers import Horizontal, VerticalScroll
+from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Static
 
 from prehole import shell, style
+from prehole.recipes import RECIPES, Recipe
 from prehole.secrets import Secrets
+from prehole.shell import Shell
 from prehole.store import StoreError
+from prehole.tui import prefs
 from prehole.tui.dialogs import Confirm
 from prehole.tui.traffic import clean
 
 if TYPE_CHECKING:
+    from prehole.engine.server import ProxyServer
     from prehole.tui.app import PreholeApp
     from prehole.tui.base import Keys
 
-_LINE = re.compile(r"(export |set -gx |\$env:)(\w+)(=| = | )(.*)", re.S)
+_LINE = re.compile(r"(export |set -gx |\$env:)?(\w+)(=| = | )(.*)", re.S)
 HIDDEN = "••••••••"
+_MARK = "PREHOLEHIDDEN"  # stands in for a secret while quoting, so quoting does not change
+SHELL_NAMES = {
+    Shell.powershell: "PowerShell",
+    Shell.bash: "bash / zsh",
+    Shell.fish: "fish",
+    Shell.dotenv: ".env",
+}
+
+
+def recipe_with_tool(proxy: ProxyServer) -> Recipe | None:
+    recipe = RECIPES.get(proxy.profile.recipe)
+    return recipe if recipe and recipe.tool else None
+
+
+def variables(proxy: ProxyServer, *, curl: bool = False) -> dict[str, str]:
+    """One view's variables: the tool's, or the general ones."""
+    parts = proxy.client_vars()
+    if recipe_with_tool(proxy) is None:
+        return parts.shell  # the general ones, and any the profile adds itself
+    return parts.general if curl else parts.tool
+
+
+class Choice(Static):
+    """One of a row of options, the chosen one in brackets."""
+
+    DEFAULT_CSS = f"""
+    Choice {{ width: auto; height: 1; margin-right: 1; color: {style.MUTED}; }}
+    Choice:hover {{ background: {style.RIM}; color: {style.TEXT}; }}
+    Choice.-chosen {{ color: {style.AMBER}; text-style: bold; }}
+    """
+
+    class Chosen(Message):
+        def __init__(self, group: str, value: str) -> None:
+            super().__init__()
+            self.group, self.value = group, value
+
+    def __init__(self, group: str, value: str, label: str) -> None:
+        super().__init__(classes=group, markup=False)
+        self.group, self.value, self.label = group, value, label
+
+    def choose(self, chosen: bool, label: str = "") -> None:
+        self.label = label or self.label
+        self.set_class(chosen, "-chosen")
+        self.update(f"[{self.label}]" if chosen else f" {self.label} ")
+
+    def on_click(self) -> None:
+        self.post_message(self.Chosen(self.group, self.value))
+
+
+class Snippet(Static):
+    """A box of text to paste: a click copies it."""
+
+    class Clicked(Message):
+        def __init__(self, what: str) -> None:
+            super().__init__()
+            self.what = what
+
+    def __init__(self, what: str, key: str) -> None:
+        super().__init__(id=what, classes="box", markup=False)
+        self.what = what
+        self.border_subtitle = f" {key} or click copies "
+        self.copies = ""  # what goes to the clipboard: the real values
+
+    def on_click(self, event: events.Click) -> None:
+        self.post_message(self.Clicked(self.what))
+
+
+class ToSettings(Static):
+    class Clicked(Message):
+        pass
+
+    def on_click(self) -> None:
+        self.post_message(self.Clicked())
 
 
 class ConnectTab(VerticalScroll, can_focus=True):
-    """The variables, a ready command, and the local credentials."""
+    """The variables, ready commands, and the local credentials."""
 
     DEFAULT_CSS = f"""
     ConnectTab {{ padding: 0 1; scrollbar-size-vertical: 1; }}
+    ConnectTab #choosers {{ height: auto; margin-bottom: 1; layout: horizontal; }}
+    ConnectTab.-short #choosers {{ margin-bottom: 0; }}
+    ConnectTab .chooser {{ width: auto; height: 1; }}
+    ConnectTab .chooser-name {{ width: auto; margin-right: 1; color: {style.MUTED}; }}
+    ConnectTab #view-chooser {{ margin-right: 3; }}
     ConnectTab .box {{
         border: round {style.RIM}; border-title-color: {style.MUTED};
-        padding: 0 1; height: auto; margin-bottom: 1;
+        border-subtitle-color: {style.MUTED}; padding: 0 1; height: auto;
     }}
-    ConnectTab:focus .box {{ border: round {style.RIM}; }}
-    ConnectTab:focus #env {{ border: round {style.AMBER}; }}
+    ConnectTab .box:hover {{ background: {style.PANEL}; border: round {style.MUTED}; }}
+    ConnectTab:focus #vars {{ border: round {style.AMBER}; }}
     ConnectTab:focus {{ background-tint: 0%; }}
+    ConnectTab #who {{ margin-top: 1; }}
+    ConnectTab.-short #who {{ margin-top: 0; }}
+    ConnectTab #to-settings {{ width: auto; }}
+    ConnectTab #to-settings:hover {{ background: {style.RIM}; }}
     """
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("c", "copy", "copy the variables"),
-        Binding("e", "copy_exec", "copy the command"),
+        Binding("c", "copy('vars')", "copy the variables"),
+        Binding("s", "copy('set')", "copy the line that sets them all"),
+        Binding("r", "copy('run')", "copy the command to run"),
+        Binding("e", "copy('exec')", "copy the one-go command"),
+        Binding("t", "view", "show the tool or curl"),
+        Binding("o", "shell", "show for the next shell"),
         Binding("v", "reveal", "show or hide the password"),
         Binding("g", "new_credentials", "new local credentials"),
     ]
     KEYS: ClassVar[Keys] = [
-        ("c", "copy env"),
-        ("e", "copy command"),
+        ("c", "copy"),
+        ("r", "command"),
+        ("t", "view"),
+        ("o", "shell"),
         ("v", "reveal"),
-        ("g", "new password"),
         ("escape", "up"),
     ]
 
@@ -57,6 +150,7 @@ class ConnectTab(VerticalScroll, can_focus=True):
         super().__init__()
         self.slug = slug
         self.revealed = False
+        self.curl = False  # show plain curl although there is a tool
 
     @property
     def prehole(self) -> PreholeApp:
@@ -66,72 +160,154 @@ class ConnectTab(VerticalScroll, can_focus=True):
         return self
 
     def compose(self) -> ComposeResult:
-        for name, title in (("env", "environment"), ("run", "or run one command with them set")):
-            box = Static(id=name, classes="box")
-            box.border_title = f" {title} "
-            yield box
-        yield Static(id="who")
+        with Horizontal(id="choosers"):
+            with Horizontal(id="view-chooser", classes="chooser"):
+                yield Static("show", classes="chooser-name")
+                yield Choice("view", "tool", "tool")
+                yield Choice("view", "curl", "curl")
+            with Horizontal(classes="chooser"):
+                yield Static("for", classes="chooser-name")
+                for kind, label in SHELL_NAMES.items():
+                    yield Choice("shell", kind.value, label)
+        for what, key in (("vars", "c"), ("set", "s"), ("run", "r"), ("exec", "e")):
+            yield Snippet(what, key)
+        yield Static(id="who", markup=False)
+        yield ToSettings("Change the local prehole security in settings (5).", id="to-settings")
 
     def on_mount(self) -> None:
         self.refresh_view()
 
-    def _command(self) -> str:
-        proxy = self.prehole.supervisor.proxies.get(self.slug)
-        mode = proxy.profile.local_auth.mode if proxy else "none"
-        here = shell.current()
-        user, password, key, url = (
-            shell.variable(f"PREHOLE_{name}", here) for name in ("USER", "PASSWORD", "KEY", "URL")
-        )
-        header = proxy.profile.local_auth.header if proxy else ""
-        if here is shell.Shell.powershell:  # without double quotes, which it loses on the way
-            auth = {"basic": f"-u {user}:{password} ", "header": f"-H ('{header}: ' + {key}) "}
-            inner = f"curl.exe {auth.get(mode, '')}{url}/"
-        else:
-            auth = {"basic": f'-u "{user}:{password}" ', "header": f'-H "{header}: {key}" '}
-            inner = f'curl {auth.get(mode, "")}"{url}/"'
-        return f"prehole exec {self.slug} -- {shell.run_in(inner, here)}"
+    def on_resize(self) -> None:
+        self.set_class(self.app.size.height < 30, "-short")
 
     def refresh_view(self) -> None:
         proxy = self.prehole.supervisor.proxies.get(self.slug)
-        if proxy is None or not self.query("#who"):
+        if proxy is None or not self.query("#to-settings"):
             return
-        env = proxy.client_env()
-        secret = {proxy.secrets.local_password, proxy.secrets.local_key} - {""}
+        recipe = recipe_with_tool(proxy)
+        curl = self.curl or recipe is None
+        kind = prefs.shell_of(self.prehole.store.home)
+        self.query_one("#view-chooser").display = recipe is not None
+        for choice in self.query(Choice):
+            if choice.group == "shell":
+                choice.choose(choice.value == kind)
+            elif recipe is not None:
+                name = recipe.tool if choice.value == "tool" else ""
+                choice.choose((choice.value == "curl") == curl, name)
+        self._show_variables(proxy, recipe, curl, kind)
+        self._show_commands(proxy, recipe, curl, kind)
+        self._show_who(proxy)
+
+    def _show_variables(
+        self, proxy: ProxyServer, recipe: Recipe | None, curl: bool, kind: Shell
+    ) -> None:
+        env = variables(proxy, curl=curl)
+        secrets = {proxy.secrets.local_password, proxy.secrets.local_key} - {""}
+        shown = dict(env)
+        if not self.revealed:
+            for name, value in shown.items():
+                for secret in secrets:
+                    value = value.replace(secret, _MARK)
+                shown[name] = value
         out = Text()
-        for line in shell.assignments(env, shell.current()):
-            match = _LINE.match(line)
-            assert match is not None  # noqa: S101
-            before, name, between, value = match.groups()
-            if not self.revealed:
-                for word in secret:
-                    value = value.replace(word, HIDDEN)
-            out.append(before, style.MUTED).append(name, style.TEAL)
-            out.append(between, style.MUTED).append(value + "\n", style.TEXT)
+        for line in shell.assignments(shown, kind):
+            line = line.replace(_MARK, HIDDEN)
+            if match := _LINE.match(line):
+                before, name, between, value = match.groups("")
+                out.append(before, style.MUTED).append(name, style.TEAL)
+                out.append(between, style.MUTED).append(value + "\n", style.TEXT)
         out.rstrip()
-        self.query_one("#env", Static).update(out)
-        prompt = "> " if shell.current() is shell.Shell.powershell else "$ "
-        self.query_one("#run", Static).update(Text.assemble((prompt, style.MUTED), self._command()))
+        box = self.query_one("#vars", Snippet)
+        box.update(out)
+        box.copies = "".join(line + "\n" for line in shell.assignments(env, kind))
+        if recipe and not curl:
+            box.border_title = f" {recipe.tool} variables, from the {recipe.title} recipe "
+        elif recipe is None and proxy.client_vars().tool:
+            box.border_title = " general prehole variables, and this profile's own "
+        else:
+            box.border_title = " general prehole variables "
+
+    def _show_commands(
+        self, proxy: ProxyServer, recipe: Recipe | None, curl: bool, kind: Shell
+    ) -> None:
+        for box in self.query(Snippet):
+            box.display = box.what == "vars" or kind is not Shell.dotenv  # a file runs nothing
+        if kind is Shell.dotenv:
+            return
+        mode, header = proxy.profile.local_auth.mode, proxy.profile.local_auth.header
+        if recipe and not curl:
+            run = shell.tool_line(recipe.example, kind)
+            go = shell.exec_line(self.slug, recipe.exec_example, kind)
+        else:
+            run = shell.curl_line(mode, header, kind)
+            go = shell.curl_exec(self.slug, mode, header, kind)
+        prompt = "> " if kind is Shell.powershell else "$ "
+        for what, title, command in (
+            ("set", "set them all in this shell", shell.set_all(self.slug, kind, shell.current())),
+            ("run", "then run (needs the variables above)", run),
+            ("exec", "or in one go, nothing to set first", go),
+        ):
+            box = self.query_one(f"#{what}", Snippet)
+            box.border_title = f" {title} "
+            box.update(Text.assemble((prompt, style.MUTED), clean(command)))
+            box.copies = command
+
+    def _show_who(self, proxy: ProxyServer) -> None:
         mode = proxy.profile.local_auth.mode
         who = Text()
+        passes_on = (
+            "Prehole forwards the request with the real credentials so the backend "
+            "authentication is not exposed to the calling app."
+        )
         if mode == "none":
             who.append("No local credentials: ", style.GOLD)
-            who.append("anything on this machine can use this proxy.", style.MUTED)
+            who.append(f"anything on this machine can use this proxy. {passes_on}", style.MUTED)
         else:
             what = "a username and password" if mode == "basic" else "a key in a header"
-            who.append(f"Tools sign in here with {what}. ", style.MUTED)
-            who.append("The backend's real credential never leaves prehole.", style.MUTED)
+            who.append(
+                f"Tools authenticate locally against prehole with {what}. {passes_on}", style.MUTED
+            )
         if proxy.profile.listen.external:
             who.append("\nOther machines can reach this proxy.", style.GOLD)
         self.query_one("#who", Static).update(who)
 
-    def action_copy(self) -> None:
-        proxy = self.prehole.supervisor.proxies.get(self.slug)
-        if proxy:
-            lines = shell.assignments(proxy.client_env(), shell.current())
-            self.prehole.copy("\n".join(lines) + "\n", "connection settings")
+    def _copy(self, what: str) -> None:
+        box = self.query_one(f"#{what}", Snippet)
+        if not box.display or not self.prehole.supervisor.proxies.get(self.slug):
+            return
+        named = {"vars": "connection settings", "set": "line"}.get(what, "command")
+        self.prehole.copy(box.copies, named)
 
-    def action_copy_exec(self) -> None:
-        self.prehole.copy(self._command(), "command")
+    def action_copy(self, what: str) -> None:
+        self._copy(what)
+
+    def on_snippet_clicked(self, message: Snippet.Clicked) -> None:
+        self._copy(message.what)
+
+    def action_view(self) -> None:
+        proxy = self.prehole.supervisor.proxies.get(self.slug)
+        if proxy and recipe_with_tool(proxy):
+            self.curl = not self.curl
+            self.refresh_view()
+
+    def action_shell(self) -> None:
+        shells = prefs.SHELLS
+        at = shells.index(prefs.shell_of(self.prehole.store.home))
+        self._use(shells[(at + 1) % len(shells)])
+
+    def _use(self, kind: Shell) -> None:
+        prefs.keep_shell(self.prehole.store.home, kind)
+        self.refresh_view()
+
+    def on_choice_chosen(self, message: Choice.Chosen) -> None:
+        if message.group == "shell":
+            self._use(Shell(message.value))
+        else:
+            self.curl = message.value == "curl"
+            self.refresh_view()
+
+    async def on_to_settings_clicked(self) -> None:
+        await self.screen.run_action("tab('settings')")
 
     def action_reveal(self) -> None:
         self.revealed = not self.revealed

@@ -6,6 +6,7 @@ import base64
 import binascii
 import hmac
 import json
+import re
 from collections.abc import Mapping
 
 from multidict import CIMultiDictProxy
@@ -14,6 +15,11 @@ from ..profile import LocalAuth
 from ..secrets import Secrets
 
 LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
+# How a container names the machine it runs on. Unlike the names above, their DNS is not ours to
+# trust, so they only count where a local credential is asked for too.
+CONTAINER_NAMES = ("host.docker.internal", "gateway.docker.internal", "host.containers.internal")
+# names under .localhost always mean this machine (RFC 6761), so no page can rebind them
+_LOCALHOST_NAME = re.compile(r"(?:[a-z0-9_-]+\.)+localhost\Z")
 CHALLENGE = 'Basic realm="prehole"'
 
 
@@ -37,9 +43,16 @@ def host_name(host: str) -> str:
     return name.lower()
 
 
-def loopback_host_ok(headers: CIMultiDictProxy[str]) -> bool:
-    """On loopback, a Host that is not a loopback name is a DNS rebinding attempt."""
-    return host_name(headers.get("Host", "")) in LOOPBACK_NAMES
+def accepted_name(name: str, *, containers: bool) -> bool:
+    """Whether a name in a Host header means this machine."""
+    if name in LOOPBACK_NAMES or _LOCALHOST_NAME.match(name):
+        return True
+    return containers and name in CONTAINER_NAMES
+
+
+def loopback_host_ok(headers: CIMultiDictProxy[str], *, containers: bool = False) -> bool:
+    """On loopback, a Host that does not name this machine is a DNS rebinding attempt."""
+    return accepted_name(host_name(headers.get("Host", "")), containers=containers)
 
 
 def cross_site(headers: CIMultiDictProxy[str], scheme: str, port: int) -> bool:
@@ -72,10 +85,10 @@ def check_headers(headers: CIMultiDictProxy[str], auth: LocalAuth, secrets: Secr
         return False
     value = values[0].strip()
     if auth.mode == "header":
-        # some SDKs can only send "Authorization: Bearer <key>"
+        # some SDKs can only send "Authorization: Bearer <key>", and gh sends "token <key>"
         scheme, _, rest = value.partition(" ")
-        bearer = scheme.lower() == "bearer" and _equal(rest.strip(), secrets.local_key)
-        return _equal(value, secrets.local_key) or bearer
+        prefixed = scheme.lower() in ("bearer", "token") and _equal(rest.strip(), secrets.local_key)
+        return _equal(value, secrets.local_key) or prefixed
     scheme, _, encoded = value.partition(" ")
     if scheme.lower() != "basic":
         return False

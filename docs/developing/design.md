@@ -21,6 +21,7 @@ client ──> listener ──> host check ──> local auth ──> policy ─
 | `shell.py` | Quoting and assignments for bash, zsh, fish and PowerShell: everything prehole offers to paste |
 | `recipes.py` | Ready-made starting points for well-known APIs. The only product-specific code |
 | `engine/policy.py` | Path checks and allow/deny/read-only rules |
+| `engine/graphql.py` | Whether a GraphQL body only reads, for read-only mode |
 | `engine/rewrite.py`, `engine/masker.py` | Streaming replacement of backend URLs and echoed credentials in responses |
 | `engine/server.py` | `ProxyServer`: one profile's listener and forwarding |
 | `engine/supervisor.py` | All proxies: start, stop, enable, disable, live reload of changed files |
@@ -59,8 +60,12 @@ The supervisor polls the modification times of profiles and secrets once a secon
 
 - Loopback only (`127.0.0.1` and, when the machine has it, `::1` on the same port) unless
   `listen.external`.
-- On loopback the `Host` header must name `127.0.0.1`, `localhost` or `[::1]`, otherwise `421`.
-  This stops DNS rebinding.
+- On loopback the `Host` header must name `127.0.0.1`, `localhost`, `[::1]` or a name under
+  `.localhost` (always this machine, RFC 6761), otherwise `421`. This stops DNS rebinding.
+  `host.docker.internal`, `gateway.docker.internal` and `host.containers.internal` are accepted
+  too, but only when local credentials are asked for, as their DNS is not ours.
+- A tool may use a proxy as its HTTP proxy (`gh` does, under `prehole exec`): of an
+  absolute-form target only path and query are used.
 - In `basic` mode, a request with `Sec-Fetch-Site: cross-site` or `same-site` gets `403`, as a
   browser can resend stored credentials for another site's page. `Origin` alone is not looked at
   there, and `header` mode needs no check.
@@ -73,6 +78,7 @@ The supervisor polls the modification times of profiles and secrets once a secon
 
 - Compared in constant time. Missing or wrong: `401`, with `WWW-Authenticate: Basic
   realm="prehole"` in basic mode. The request never reaches the backend.
+- In `header` mode the key may follow `Bearer` or `token` (as `gh` sends it).
 - The credential header is always removed before forwarding. In `basic` mode that is
   `Authorization`; in `header` mode the configured header only, so a client's own `Authorization`
   still passes; in `none` mode nothing is removed.
@@ -97,6 +103,10 @@ The supervisor polls the modification times of profiles and secrets once a secon
 - Order: `deny` wins; then read-only; then, if `allow` is not empty, something must match it.
 - Read-only lets `GET`, `HEAD` and `OPTIONS` through, plus what `read_only_allow` matches. A
   websocket (method `WS`) can carry writes, so read-only refuses it unless listed.
+- `GRAPHQL pattern`, in `read_only_allow` only, lets a `POST` through read-only mode when
+  `engine/graphql.py` finds nothing but queries in its body. The policy answers "refused, unless
+  the body says so" (`Decision.graphql`), so a caller that does not look fails closed. The body is
+  held (1 MB at most), checked, and those bytes are sent. In doubt it is refused.
 - `X-HTTP-Method-Override`, `X-Method-Override` and `X-HTTP-Method` are refused in read-only mode
   or when any rule is set, unless they repeat the real method. `X-Original-URL` and
   `X-Rewrite-URL` are refused then too. `_` counts as `-` in these names. `CONNECT` and `TRACE`
@@ -158,6 +168,17 @@ secret went into, common API key headers, and query parameters such as `access_t
 one. Bodies are captured as sent, up to 64 KB for the UI, or up to `logging.max_mb / 4` when
 `logging.bodies` is on. A compressed body is captured decoded. Once the logs have an exchange,
 its bodies in the history are cut to 64 KB, and a proxy's history holds at most 32 MB of them.
+
+## Pointing tools at a proxy
+
+A tool's variables come from the profile's recipe, with the profile's `client.env` over them (an
+empty value takes one away), so a profile gets what a newer prehole adds. `client.exec_env`, and
+the recipe's, are only for `prehole exec`: they reach too far for a whole shell, as `HTTP_PROXY`
+does. `ProxyServer.client_vars()` keeps tool, general (`PREHOLE_*`) and exec-only ones apart.
+`prehole env` prints the first two.
+
+When the exec variables make the proxy the command's `HTTP_PROXY`, `localhost` entries are taken
+out of its `NO_PROXY`: they cover `*.localhost`, and would send the tool straight past prehole.
 
 ## Logs
 

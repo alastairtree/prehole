@@ -342,3 +342,40 @@ def test_login_with_a_pasted_address(backend, home):
         login.until(login.out, "Signed in to p")
         assert login.process.wait(20) == 0
     assert isinstance(Store(home).secrets("p").token, Token)
+
+
+SEEN = "import json, os; print(json.dumps(dict(os.environ)))"
+
+
+def exec_environment(**mine: str) -> dict[str, str]:
+    clean = {k: v for k, v in os.environ.items() if not k.upper().endswith("_PROXY")}
+    done = cli("exec", "gh", "-q", "--", sys.executable, "-c", SEEN, env={**clean, **mine})
+    assert done.returncode == 0, done.stderr
+    return {k.upper() if os.name == "nt" else k: v for k, v in json.loads(done.stdout).items()}
+
+
+def test_exec_makes_prehole_the_tools_http_proxy(backend, home):
+    added = cli(
+        "add", backend, "--name", "gh", "--recipe", "github", "--secret-stdin", "--no-probe",
+        "--port", str(free_port()), input="REAL\n",
+    )  # fmt: skip
+    assert added.returncode == 0, added.stderr
+    env = exec_environment(
+        NO_PROXY="localhost,.localhost,*.github.localhost:80,corp.example",
+        HTTPS_PROXY="http://corp.example:1",
+        http_proxy="http://corp.example:2",
+        GH_TOKEN="my-own",
+    )
+    key = Store(home).secrets("gh").local_key
+    url = env["PREHOLE_URL"]
+    assert env["HTTP_PROXY"] == url and env.get("http_proxy", url) == url
+    assert env["GH_HOST"] == "github.localhost" and env["GH_TOKEN"] == key
+    assert env["HTTPS_PROXY"] == "http://corp.example:1"
+    # "localhost" would also cover *.localhost, and send gh past prehole
+    assert env["NO_PROXY"] == "corp.example,127.0.0.1,::1"
+    everything = exec_environment(NO_PROXY="*", HTTPS_PROXY="http://corp.example:1")
+    assert "HTTPS_PROXY" not in everything and everything["NO_PROXY"] == "127.0.0.1,::1"
+    # none of it is for a person's own shell
+    shell = cli("env", "gh", "--shell", "bash").stdout
+    assert "GH_ENTERPRISE_TOKEN" in shell
+    assert not any(n in shell for n in ("HTTP_PROXY", "GH_HOST", "GH_TOKEN="))

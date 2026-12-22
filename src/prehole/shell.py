@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import unicodedata
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
 
@@ -20,6 +21,7 @@ class Shell(StrEnum):
     fish = "fish"
     powershell = "powershell"
     dotenv = "dotenv"
+    docker = "docker"  # `docker run --env-file`: what follows the = is the value, quotes and all
 
 
 def current(environ: Mapping[str, str] = os.environ, system: str = os.name) -> Shell:
@@ -73,7 +75,11 @@ def quote(text: str, shell: Shell) -> str:
 
 
 def assign(name: str, value: str, shell: Shell) -> str:
-    """The line that sets an environment variable."""
+    """The line that sets an environment variable; ValueError when docker cannot hold the value."""
+    if shell is Shell.docker:
+        if any(unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") for char in value):
+            raise ValueError(f"{name} holds a line break or other control character")
+        return f"{name}={value}"
     if shell is Shell.fish:
         return f"set -gx {name} {quote(value, shell)};"
     if shell is Shell.powershell:
@@ -116,3 +122,73 @@ def curl(words: Iterable[str], body: str, shell: Shell) -> str:
     # .NET's own calls, as cmdlets go missing when one PowerShell is started from the other
     make, drop = "$f = [IO.Path]::GetTempFileName()", "[IO.File]::Delete($f)"
     return f"& {{ {make}; try {{ {write}; {send} }} finally {{ {drop} }} }}"
+
+
+# -- the commands prehole offers ------------------------------------------------------------
+
+_BARE = re.compile(r"[A-Za-z0-9_./][A-Za-z0-9_./-]*\Z")  # plain to every shell, PowerShell too
+_REFERENCE = re.compile(r"\$([A-Z_][A-Z0-9_]*)")
+
+
+def word(text: str, shell: Shell) -> str:
+    """A word of a command, quoted only if it has to be."""
+    return text if _BARE.match(text) else quote(text, shell)
+
+
+def _inside(text: str, shell: Shell) -> str:
+    """Text to put between double quotes."""
+    if shell is Shell.powershell:
+        return re.sub(r'([`$"“”„])', r"`\1", text)
+    return re.sub(r'([$"\\]' + ("" if shell is Shell.fish else "|`") + ")", r"\\\1", text)
+
+
+def set_all(slug: str, shell: Shell, native: Shell) -> str:
+    """The one line that sets every variable; `native` is what `prehole env` picks by itself."""
+    posix = (Shell.bash, Shell.zsh)
+    same = shell is native or (shell in posix and native in posix)
+    env = f"prehole env {word(slug, shell)}" + ("" if same else f" --shell {shell}")
+    if shell is Shell.fish:
+        return f"{env} | source"
+    if shell is Shell.powershell:
+        return f"{env} | Out-String | Invoke-Expression"
+    return f'eval "$({env})"'
+
+
+def tool_line(template: str, shell: Shell) -> str:
+    """A recipe's example, where $NAME is a variable, as this shell writes it."""
+    if shell is not Shell.powershell and template.startswith("python "):
+        template = "python3 " + template.removeprefix("python ")  # there may be no `python`
+    return _REFERENCE.sub(lambda match: variable(match[1], shell), template)
+
+
+def curl_line(mode: str, header: str, shell: Shell) -> str:
+    """A first curl call, for a shell where the PREHOLE_ variables are set."""
+    user, password, key, url = (
+        variable(f"PREHOLE_{name}", shell) for name in ("USER", "PASSWORD", "KEY", "URL")
+    )
+    auth = {
+        "basic": f'-u "{user}:{password}" ',
+        "header": f'-H "{_inside(header, shell)}: {key}" ',
+    }
+    program = "curl.exe" if shell is Shell.powershell else "curl"
+    return f'{program} {auth.get(mode, "")}"{url}/"'
+
+
+def exec_line(slug: str, words: Iterable[str], shell: Shell) -> str:
+    """`prehole exec` of these words."""
+    command = " ".join(word(w, shell) for w in words)
+    return f"prehole exec {word(slug, shell)} -- {command}"
+
+
+def curl_exec(slug: str, mode: str, header: str, shell: Shell) -> str:
+    """The same curl call through `prehole exec`, with nothing to set first."""
+    if shell is Shell.powershell:  # without double quotes, which it loses on the way
+        user, password, key, url = (
+            variable(f"PREHOLE_{name}", shell) for name in ("USER", "PASSWORD", "KEY", "URL")
+        )
+        header = re.sub("(['‘’‚‛])", r"\1\1", header)
+        auth = {"basic": f"-u {user}:{password} ", "header": f"-H ('{header}: ' + {key}) "}
+        inner = f"curl.exe {auth.get(mode, '')}{url}/"
+    else:  # sh reads the inner line, whatever shell the outer one is typed into
+        inner = curl_line(mode, header, Shell.bash)
+    return f"prehole exec {word(slug, shell)} -- {run_in(inner, shell)}"

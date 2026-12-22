@@ -771,6 +771,99 @@ def test_client_env(home):
     assert server.client_env()["PREHOLE_KEY"] == "k"
 
 
+def test_client_variables_come_apart(home):
+    profile = Profile(
+        url="http://example.invalid",
+        listen={"port": 7740},
+        recipe="github",
+        client={"env": {"MINE": "{host}"}, "exec_env": {"ALSO": "{url}"}},
+    )
+    secrets = Secrets(local_user="u", local_password="p", local_key="k")
+    server = ProxyServer("x", profile, secrets, home, Bus())
+    parts = server.client_vars("host.docker.internal")
+    there = "http://host.docker.internal:7740"
+    assert parts.tool == {
+        "GITHUB_API_URL": there,
+        "GITHUB_TOKEN": "k",
+        "GH_ENTERPRISE_TOKEN": "k",
+        "MINE": "host.docker.internal",
+    }
+    assert parts.general == {"PREHOLE_URL": there, "PREHOLE_USER": "u", "PREHOLE_PASSWORD": "p"}
+    assert parts.exec_only["HTTP_PROXY"] == parts.exec_only["ALSO"] == there
+    assert parts.shell == {**parts.tool, **parts.general}
+    assert server.client_vars("::1").general["PREHOLE_URL"] == "http://[::1]:7740"
+
+
+@pytest.mark.parametrize("scheme", ["token", "Bearer", "BEARER"])
+async def test_a_key_after_a_scheme_word(start_proxy, client, backend, scheme):
+    proxy = await start_proxy(local_auth={"mode": "header", "header": "Authorization"})
+    sent = {"Authorization": f"{scheme} {proxy.secrets.local_key}"}
+    async with client.get(proxy.url + "/a", headers=sent) as response:
+        assert response.status == 200
+        assert echoed(await response.json(), "Authorization") == []
+    for wrong in (f"{scheme} nope", f"Digest {proxy.secrets.local_key}"):
+        async with client.get(proxy.url + "/a", headers={"Authorization": wrong}) as response:
+            assert response.status == 401
+
+
+@pytest.mark.parametrize(
+    ("host", "open_proxy", "with_key"),
+    [
+        ("api.github.localhost", 200, 200),
+        ("a.b.localhost:99", 200, 200),
+        # a container reaching its host: their DNS is not ours, so only where a key is asked for
+        ("host.docker.internal", 421, 200),
+        ("gateway.docker.internal:1", 421, 200),
+        ("host.containers.internal", 421, 200),
+        ("localhost.evil.example", 421, 421),
+        ("evil.localhost.example", 421, 421),
+        ("evillocalhost", 421, 421),
+        ("x/.localhost", 421, 421),
+        (".localhost", 421, 421),
+        ("docker.internal", 421, 421),
+    ],
+)
+async def test_names_that_mean_this_machine(start_proxy, backend, host, open_proxy, with_key):
+    none = await start_proxy(local_auth=NONE)
+    answer = await raw(none.server.port, request_line("GET", "/", 0, f"Host: {host}"))
+    assert status_of(answer) == open_proxy
+    keyed = await start_proxy(local_auth={"mode": "header"})
+    line = request_line("GET", "/", 0, f"Host: {host}", f"X-API-Key: {keyed.secrets.local_key}")
+    assert status_of(await raw(keyed.server.port, line)) == with_key
+
+
+async def test_a_tool_that_uses_prehole_as_its_http_proxy(start_proxy, backend):
+    proxy = await start_proxy(local_auth=NONE, policy={"deny": ["/no"]})
+    port = proxy.server.port
+
+    async def ask(target: str, *headers: str) -> int:
+        line = request_line("GET", target, port, "Host: api.github.localhost", *headers)
+        return status_of(await raw(port, line))
+
+    assert await ask("http://api.github.localhost/a/b?c=1") == 200
+    assert backend.seen[-1]["target"] == "/a/b?c=1"
+    exchange = (await proxy.done())[-1]
+    assert exchange.target == "/a/b?c=1"  # so rules can be made from the traffic
+    assert await ask("http://api.github.localhost/no") == 403
+    # the name is this proxy's own, and no page of another may use it
+    assert await ask("/a", f"Origin: http://api.github.localhost:{port + 1}") == 403
+    assert await ask("/a", "Origin: http://api.github.localhost") == 200
+
+
+async def test_urls_in_answers_stay_on_the_name_the_tool_used(start_proxy, backend):
+    async def linked(request: web.Request) -> web.Response:
+        return web.json_response(
+            {"url": f"{backend.url}/next"}, headers={"Link": f'<{backend.url}/p2>; rel="next"'}
+        )
+
+    backend.routes["/a"] = linked
+    proxy = await start_proxy(local_auth=NONE)
+    line = request_line("GET", "/a", 0, "Host: api.github.localhost")
+    answer = await raw(proxy.server.port, line)
+    assert b'"url": "http://api.github.localhost/next"' in answer
+    assert b"<http://api.github.localhost/p2>" in answer
+
+
 async def test_a_socks_proxy_in_the_environment_is_explained(start_proxy, client, monkeypatch):
     for name in ("no_proxy", "NO_PROXY", "all_proxy", "http_proxy", "HTTP_PROXY"):
         monkeypatch.delenv(name, raising=False)

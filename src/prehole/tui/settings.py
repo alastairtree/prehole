@@ -230,15 +230,23 @@ GROUPS: list[tuple[str, list[Setting]]] = [
             S(
                 "client.env",
                 "extra variables",
-                "prehole env and prehole exec set these too, e.g. MY_API_URL={url}",
+                "prehole env and prehole exec set these too, besides the recipe's own",
                 ENV_LINES,
-            )
+            ),
+            S(
+                "client.exec_env",
+                "only for exec",
+                "just for the command prehole exec runs: too far-reaching for a shell",
+                ENV_LINES,
+            ),
         ],
     ),
 ]
 
 # a line under a group's heading
-NOTES = {"variables for tools": "placeholders: {url} {host} {port} {user} {password} {key}"}
+NOTES = {
+    "variables for tools": "e.g. MY_API_URL={url}   also {host} {port} {user} {password} {key}"
+}
 
 _REFERENCE = DOCS_URL + "reference/configuration/"
 

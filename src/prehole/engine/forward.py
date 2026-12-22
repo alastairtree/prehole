@@ -62,10 +62,11 @@ class Forwarder:
     tracked: Tracked
     target: str
     scheme: str  # of the local listener
+    body: RequestBody | None = None  # when the body had to be read before letting it through
 
     async def run(self) -> web.StreamResponse:
-        body = None
-        if self.request.body_exists:
+        body = self.body
+        if body is None and self.request.body_exists:
             body = RequestBody(self.request, self.tracked.request)
         try:
             response = await self._exchange(body)

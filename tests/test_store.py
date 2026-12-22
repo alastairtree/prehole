@@ -553,3 +553,29 @@ def test_a_profile_that_is_gone_is_not_changed(home):
     with pytest.raises(StoreError):
         Store(home).update("gone", lambda profile: profile)
     assert not list(home.profiles.glob(".gone*"))
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("HTTP_PROXY", "{url}"),
+        ("http_proxy", "{url}"),
+        ("NO_PROXY", "{url}"),
+        ("ALL_PROXY", "{url}"),
+        ("LD_PRELOAD", "{url}"),
+        ("MAKEFLAGS", "{url}"),
+        ("GH_HOST", "evil.example"),
+    ],
+)
+def test_exec_variables_are_checked_like_the_others(store, name, value):
+    p = store.parse_import(f'url = "https://x"\n[client.exec_env]\n{name} = "{value}"')
+    assert p.client.exec_env == {}
+    assert f"Left out the environment variable {name}" in " ".join(import_warnings(p))
+
+
+def test_exec_variables_that_point_here_are_kept_and_named(store):
+    p = store.parse_import('url = "https://x"\n[client.exec_env]\nMY_API_URL = "{url}"')
+    assert p.client.exec_env == {"MY_API_URL": "{url}"}
+    assert "MY_API_URL" in " ".join(import_warnings(p))
+    with pytest.raises(StoreError):
+        store.parse_import('url = "https://x"\n[client.exec_env]\nA_URL = "{url}\\u001b"')

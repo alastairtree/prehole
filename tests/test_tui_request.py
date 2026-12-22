@@ -265,3 +265,43 @@ async def test_a_large_body_does_not_stall_the_loop(store, backend, body):
         watching.cancel()
         # it was 1.3 s on a quick machine and is now near 50 ms; a busy CI machine needs 300
         assert max(worst) < 0.6
+
+
+async def test_rules_from_a_graphql_request(store, backend):
+    url, _ = backend
+    slug = add(store, url, policy=Policy(read_only=True, read_only_allow=["GRAPHQL /graphql"]))
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: slug in app.supervisor.proxies)
+        proxy = app.supervisor.proxies[slug]
+        pair = aiohttp.encode_basic_auth(proxy.secrets.local_user, proxy.secrets.local_password)
+
+        async def ask(query: str) -> Exchange:
+            async with (
+                aiohttp.ClientSession(headers={"Authorization": pair}) as session,
+                session.post(proxy.url + "/graphql", json={"query": query}) as answer,
+            ):
+                await answer.read()
+            return proxy.history[-1]
+
+        await open_request(app, pilot, slug, await ask("{ a }"))
+        # it went through, so allowing it must not offer to let every write through
+        await pilot.press("a")
+        await pilot.pause()
+        assert not isinstance(app.screen, Confirm)
+        await pilot.press("x")
+        await until(pilot, lambda: isinstance(app.screen, Confirm))
+        await pilot.press("escape")
+        await pilot.press("escape")
+
+        await until(pilot, lambda: isinstance(app.screen, Dig))
+        await open_request(app, pilot, slug, await ask("mutation { a }"))
+        await pilot.press("a")
+        await until(pilot, lambda: isinstance(app.screen, Confirm))
+        await pilot.press("tab", "enter")
+        await until(
+            pilot,
+            lambda: (
+                store.load(slug).policy.read_only_allow == ["GRAPHQL /graphql", "POST /graphql"]
+            ),
+        )
