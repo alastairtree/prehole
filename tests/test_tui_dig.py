@@ -19,7 +19,7 @@ from prehole.engine.events import Exchange
 from prehole.logs import reader
 from prehole.paths import Home
 from prehole.profile import Headers, LocalAuth, OAuth, Policy, Profile
-from prehole.recipes import RECIPES
+from prehole.recipes import RECIPES, needed_sign_in
 from prehole.shell import Shell
 from prehole.store import Store
 from prehole.tui.app import PreholeApp
@@ -532,6 +532,168 @@ async def test_a_recipe_without_a_tool_has_no_chooser(store, backend):
         assert "a username and password" in text_of(app, "#who")
         await pilot.press("t")
         assert "curl" in text_of(app, "#run")
+
+
+@pytest.mark.parametrize(
+    ("key", "mode", "said"),
+    [
+        ("github", "basic", "gh CLI needs “a key in a header”"),
+        ("prefect", "header", "prefect CLI needs “username and password”"),
+    ],
+)
+async def test_connect_says_when_the_local_sign_in_breaks_the_tool(store, backend, key, mode, said):
+    profile = RECIPES[key].build(backend)
+    profile.name = "it"
+    profile.local_auth.mode = mode
+    profile.client.env = {"MINE": "{url}"}
+    slug = store.create(profile, assign_port=False)
+    app = PreholeApp(store)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await dug(app, pilot, slug, "connect")
+        assert app.screen.query_one("#notice").display
+        assert said in text_of(app, "#notice")
+        assert not app.screen.query_one("#view-chooser").display
+        shown = text_of(app, "#vars")
+        assert "PREHOLE_URL" in shown and "MINE" in shown
+        assert "GITHUB" not in shown and "PREFECT" not in shown
+        assert "this profile's own" in box(app, "vars").border_title
+        assert "curl " in text_of(app, "#run") and "curl " in text_of(app, "#exec")
+        # nothing is wrong with a proxy that asks for nothing
+        store.update(slug, lambda p: setattr(p.local_auth, "mode", "none") or p)
+        await app.supervisor.refresh()
+        app.screen.query_one(ConnectTab).refresh_view()
+        assert not app.screen.query_one("#notice").display
+        assert app.screen.query_one("#view-chooser").display
+
+
+def test_the_sign_in_a_recipe_needs_comes_from_its_variables():
+    for key in ("openai", "anthropic", "prefect", "github"):
+        assert needed_sign_in(RECIPES[key].build("https://x.test")) is None
+    profile = RECIPES["anthropic"].build()
+    profile.local_auth.header = "X-Other"
+    assert needed_sign_in(profile) == ("header", "x-api-key")
+    # a profile that sets the variables its own way decides for itself
+    profile = RECIPES["openai"].build()
+    profile.local_auth.mode = "basic"
+    assert needed_sign_in(profile) == ("header", "Authorization")
+    profile.client.env = {"OPENAI_API_KEY": "{password}"}
+    assert needed_sign_in(profile) is None
+
+
+async def test_the_title_and_the_curl_view_count_the_profiles_own(store, backend):
+    slug = github(store, backend)
+    store.update(slug, lambda p: setattr(p.client, "env", {"MINE": "{url}"}) or p)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await dug(app, pilot, slug, "connect")
+        assert "from the GitHub recipe and this profile" in box(app, "vars").border_title
+        await pilot.press("t")
+        assert "MINE" in text_of(app, "#vars") and "GITHUB" not in text_of(app, "#vars")
+        assert "this profile's own" in box(app, "vars").border_title
+
+
+async def test_connect_for_wsl_beside_windows(store, backend, monkeypatch):
+    opened = []
+    monkeypatch.setattr("prehole.tui.app._browse", opened.append)
+    slug = github(store, backend)
+    keep_shell(store.home, Shell.bash)
+    app = PreholeApp(store)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await dug(app, pilot, slug, "connect")
+        tab = app.screen.query_one(ConnectTab)
+        assert not tab.query_one("#wsl").display
+        tab.system = "nt"
+        tab.refresh_view()
+        await pilot.pause()
+        assert 'eval "$(prehole.exe env gh --shell bash)"' in text_of(app, "#set")
+        assert "prehole.exe exec gh -- gh repo" in text_of(app, "#exec")
+        assert "installed on Windows" in box(app, "exec").border_title
+        assert "127.0.0.1 is not Windows" in text_of(app, "#wsl")
+        assert tab.query_one("#wsl").size.height == 1
+        await pilot.click("#wsl")
+        await until(pilot, lambda: bool(opened))
+        assert opened[0].endswith("guides/wsl-and-containers/#wsl-with-a-nat-network")
+        await pilot.press("t")  # sh is not there for curl through exec
+        assert not box(app, "exec").display
+        assert "curl " in text_of(app, "#run")
+
+
+async def test_connect_on_a_shut_proxy_that_picks_its_port(store, backend):
+    slug = add(store, backend, enabled=False)
+    app = PreholeApp(store)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await dug(app, pilot, slug, "connect")
+        assert "open it first" in text_of(app, "#notice")
+        assert not any(box(app, name).display for name in ("vars", "set", "run"))
+        assert box(app, "exec").display
+        app.copy_to_clipboard("as it was")
+        for key in "csr":
+            await pilot.press(key)
+        assert app.clipboard == "as it was"
+        await pilot.press("e")
+        assert app.clipboard.startswith("prehole")
+
+
+async def test_the_shell_can_be_changed_when_it_cannot_be_kept(store, backend):
+    slug = add(store, backend)
+    keep_shell(store.home, Shell.bash)
+    (store.home.root / "ui.json").unlink()
+    (store.home.root / "ui.json").mkdir()
+    app = PreholeApp(store)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await dug(app, pilot, slug, "connect")
+        await pilot.press("o")  # bash, then fish
+        assert "set -gx PREHOLE_URL" in text_of(app, "#vars")
+        assert shell_of(store.home) is Shell.fish
+
+
+async def test_every_shell_can_be_clicked_on_a_narrow_screen(store, backend):
+    slug = github(store, backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(60, 30)) as pilot:
+        await dug(app, pilot, slug, "connect")
+        for choice in app.screen.query(".shell"):
+            assert 0 < choice.region.right <= 60
+
+
+async def test_settings_keep_what_was_not_changed(store, backend):
+    env = {"TAB_FREE": " x ", "PLAIN": "1"}
+    slug = add(store, backend, client={"env": env, "exec_env": {"CERT": "line1\nB=2"}})
+    store.update(slug, lambda p: setattr(p, "notes", "one\ntwo") or p)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await dug(app, pilot, slug, "settings")
+        fields = {f.setting.path: f for f in app.screen.query(Field)}
+        box_ = fields["client.env"].query_one(TextArea)
+        box_.focus()
+        box_.text += "\nNEW=1"
+        await pilot.press("tab")
+        await until(pilot, lambda: "NEW" in store.load(slug).client.env)
+        assert store.load(slug).client.env == {**env, "NEW": "1"}
+        # what a line cannot hold is left to the file
+        locked = fields["client.exec_env"]
+        assert locked.query_one(TextArea).read_only and not locked.edited
+        said = str(locked.query_one(".help", Static).render())
+        assert "line break" in said and f"profiles/{slug}.toml" in said
+        assert "client.exec_env" in said
+        assert fields["notes"].query_one(Input).disabled
+        assert await app.screen.query_one(SettingsTab).save_pending() is None
+    assert store.load(slug).client.exec_env == {"CERT": "line1\nB=2"}
+    assert store.load(slug).notes == "one\ntwo"
+
+
+async def test_a_header_cannot_be_added_twice_in_another_case(store, backend):
+    slug = add(store, backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await dug(app, pilot, slug, "settings")
+        field = next(f for f in app.screen.query(Field) if f.setting.path == "headers.set")
+        field.query_one(TextArea).focus()
+        field.query_one(TextArea).text = "X-A: 1\nx-a: 2"
+        await pilot.press("ctrl+s")
+        await until(pilot, lambda: field.problem)
+        assert "there twice" in str(field.query_one(".help", Static).render())
+        assert not store.load(slug).headers.set
 
 
 async def test_the_rules_tab_says_a_graphql_request_depends(store, backend):

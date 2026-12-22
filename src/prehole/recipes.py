@@ -293,6 +293,28 @@ def kept_from(profile: Profile, program: str) -> tuple[set[str], set[str]]:
     return skipped, away | (secret - mine.keys())
 
 
+def needed_sign_in(profile: Profile) -> tuple[str, str] | None:
+    """The local sign-in the recipe's variables need and the profile does not ask for.
+
+    As (mode, key header); None when they work as things are.
+    """
+    recipe = RECIPES.get(profile.recipe)
+    mode, header = profile.local_auth.mode, profile.local_auth.header
+    if recipe is None or mode == "none":  # a proxy that asks for nothing takes anything
+        return None
+    env, exec_env = client_templates(profile)
+    used = " ".join({**exec_env, **env}.get(name, "") for name in (*recipe.env, *recipe.exec_env))
+    if "{key}" in used:
+        made = recipe.make(profile.url, "X-API-Key") if recipe.make else {}
+        # a tool sends its key in one header only: the one the recipe asks for it in
+        wanted = made["local_auth"].header if "local_auth" in made else header
+        if mode != "header" or header.lower() != wanted.lower():
+            return "header", wanted
+    elif ("{user}" in used or "{password}" in used) and mode != "basic":
+        return "basic", header
+    return None
+
+
 def missing_reads(profile: Profile) -> list[str]:
     """Reads the recipe lets by in read-only mode, and this perhaps older profile does not."""
     recipe = RECIPES.get(profile.recipe)

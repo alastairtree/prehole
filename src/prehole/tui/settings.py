@@ -36,47 +36,93 @@ class Kind:
     """How a value is shown in a text box, and read back from it."""
 
     show: Callable[[Any], str]
-    read: Callable[[str], Any]
+    read: Callable[..., Any]  # a table is also given what it was before
     lines: bool = False  # an entry per line, in a box of its own
+    table: bool = False  # read with the old value, to keep the entries left alone
+    separator: str = ""  # what a part must not hold, as it would be split there
 
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def _pairs(separator: str) -> Kind:
-    def read(text: str) -> dict[str, str]:
+    def show(value: dict[str, str]) -> str:
+        return " ;; ".join(f"{k}{separator}{x}" for k, x in value.items())
+
+    def read(text: str, old: dict[str, str]) -> dict[str, str]:
+        # an entry left as it was shown keeps its exact value, spaces and all
+        kept = {show({k: x}).strip(): (k, x) for k, x in old.items()}
         out = {}
         for part in filter(None, (p.strip() for p in text.split(";;"))):
-            name, found, value = part.partition(separator)
-            if not found:
-                raise ValueError(f"write it as name{separator}value, with ;; between several")
-            out[name.strip()] = value.strip()
+            if part in kept:
+                name, value = kept[part]
+            else:
+                name, found, value = part.partition(separator)
+                if not found:
+                    raise ValueError(f"write it as name{separator}value, with ;; between several")
+                name, value = name.strip(), value.strip()
+            out[name] = value
         return out
 
-    return Kind(lambda v: " ;; ".join(f"{k}{separator}{x}" for k, x in v.items()), read)
+    return Kind(show, read, table=True, separator=";;")
 
 
-def _lines(shown: str, separators: str, name_ok: re.Pattern[str] | None = None) -> Kind:
-    """A table as `name<shown>value` lines, split at the first of `separators`."""
+def _lines(
+    shown: str, separators: str, name_ok: re.Pattern[str] | None = None, *, fold: bool = False
+) -> Kind:
+    """A table as `name<shown>value` lines, split at the first of `separators`.
+
+    With `fold`, names that differ only in case are the same name.
+    """
     split = re.compile(f"[{separators}]")
 
-    def read(text: str) -> dict[str, str]:
+    def show(value: dict[str, str]) -> str:
+        return "\n".join(f"{k}{shown}{x}" for k, x in value.items())
+
+    def read(text: str, old: dict[str, str]) -> dict[str, str]:
+        # a line left as it was shown keeps its exact name and value, spaces and all
+        kept = {show({k: x}): (k, x) for k, x in old.items()}
         out: dict[str, str] = {}
-        for number, line in enumerate(text.splitlines(), 1):
+        seen: set[str] = set()
+        for number, line in enumerate(text.split("\n"), 1):
             if not line.strip():
                 continue
-            parts = split.split(line, maxsplit=1)
-            name = parts[0].strip()
-            if len(parts) < 2 or not name:
-                raise ValueError(f"line {number}: write it as NAME{shown}value")
-            if name_ok and not name_ok.fullmatch(name):
-                raise ValueError(f"line {number}: a name has only letters, digits and _")
-            if name in out:
+            if line in kept:
+                name, value = kept[line]
+            else:
+                parts = split.split(line, maxsplit=1)
+                name = parts[0].strip()
+                if len(parts) < 2 or not name:
+                    raise ValueError(f"line {number}: write it as NAME{shown}value")
+                if name_ok and not name_ok.fullmatch(name):
+                    raise ValueError(f"line {number}: a name has only letters, digits and _")
+                value = parts[1].strip()
+            same = name.lower() if fold else name
+            if same in seen:
                 raise ValueError(f"line {number}: {name} is there twice")
-            out[name] = parts[1].strip()
+            seen.add(same)
+            out[name] = value
         return out
 
-    return Kind(lambda v: "\n".join(f"{k}{shown}{x}" for k, x in v.items()), read, lines=True)
+    return Kind(show, read, lines=True, table=True)
+
+
+def _unshowable(kind: Kind, value: Any) -> str:
+    """Why a value cannot be written into its box and read back as it is, or ""."""
+    if isinstance(value, dict):
+        parts = [*value, *value.values()]
+    elif isinstance(value, list):
+        parts = value
+    else:
+        parts = [value]
+    for part in (p for p in parts if isinstance(p, str)):
+        if "\n" in part or "\r" in part:
+            return "holds a line break"
+        if clean(part) != part:
+            return "holds a control or hidden character"
+        if kind.separator and kind.separator in part:
+            return f"holds {kind.separator}"
+    return ""
 
 
 def _number(cast_to: type[int] | type[float]) -> Kind:
@@ -93,7 +139,7 @@ TEXT = Kind(str, str.strip)
 WHOLE = _number(int)
 DECIMAL = _number(float)
 WORDS = Kind(" ".join, lambda t: t.replace(",", " ").split())
-HEADER_LINES = _lines(": ", ":=")
+HEADER_LINES = _lines(": ", ":=", fold=True)
 ENV_LINES = _lines("=", "=", _ENV_NAME)
 PARAMS = _pairs("=")
 
@@ -291,14 +337,17 @@ def plain(error: ValidationError) -> str:
 class Field(Horizontal):
     """A label, its control, and a line of help that turns into the error."""
 
-    def __init__(self, setting: Setting, value: Any) -> None:
+    def __init__(self, setting: Setting, value: Any, file: str) -> None:
         super().__init__(classes="field")
         self.setting = setting
         self.value = value
+        self.file = file  # where to edit what a box cannot hold
+        self.locked = ""  # why the box cannot be typed in
         self.shown = ""  # what a text box was last given
         self.problem = False  # the help line holds an error
         if self.is_text:
             self.shown = self._display(value)
+            self.locked = _unshowable(setting.kind, value)
 
     @property
     def is_text(self) -> bool:
@@ -325,12 +374,20 @@ class Field(Horizontal):
             keys = SettingsTab.CHOICE_KEYS
         elif s.kind.lines:
             control = TextArea(self.shown, soft_wrap=False, tab_behavior="focus", compact=True)
+            control.read_only = bool(self.locked)
             keys = SettingsTab.LINES_KEYS
         else:
             control = flat(Input(self.shown, select_on_focus=False))
+            control.disabled = bool(self.locked)
         control.__dict__["KEYS"] = keys
         yield control
-        yield Static(Text(s.help), classes="help")
+        yield Static(self._resting(), classes="help")
+
+    def _resting(self) -> Text:
+        if not self.locked:
+            return Text(self.setting.help)
+        where = f"edit {self.setting.path} in {self.file}"
+        return Text(f"{self.locked}: {where}", style.GOLD)
 
     def _write(self, message: str, colour: str) -> None:
         self.query_one(".help", Static).update(Text(clean(message), colour))
@@ -341,7 +398,7 @@ class Field(Horizontal):
 
     def rest(self) -> None:
         self.problem = False
-        self._write(self.setting.help, style.MUTED)
+        self.query_one(".help", Static).update(self._resting())
 
     def _box(self) -> Input | TextArea:
         return self.query_one(TextArea) if self.setting.kind.lines else self.query_one(Input)
@@ -364,16 +421,20 @@ class Field(Horizontal):
                 self.query_one(Select).value = index
             else:
                 self.shown = self._display(value)
+                self.locked = _unshowable(s.kind, value)
                 box = self._box()
                 if isinstance(box, TextArea):
                     box.text = self.shown
+                    box.read_only = bool(self.locked)
                 else:
                     box.value = self.shown
+                    box.disabled = bool(self.locked)
+                self.rest()
 
     @property
     def edited(self) -> bool:
         """Whether a text box holds something the person typed and has not saved."""
-        if not self.is_text or not self.query("Input, TextArea"):
+        if not self.is_text or self.locked or not self.query("Input, TextArea"):
             return False
         return self._typed() != self.shown
 
@@ -388,6 +449,8 @@ class Field(Horizontal):
             return self.query_one(Toggle).value
         if s.choices is not None:
             return s.choices[cast("int", self.query_one(Select).value)][1]
+        if s.kind.table:
+            return s.kind.read(self._typed(), self.value)
         return s.kind.read(self._typed())
 
 
@@ -491,7 +554,8 @@ class SettingsTab(VerticalScroll, can_focus=True):
             if note := NOTES.get(title):
                 yield Static(Text(note), classes="note")
             for setting in settings:
-                yield Field(setting, _get(data, setting.path))
+                value = _get(data, setting.path)
+                yield Field(setting, value, f"profiles/{self.slug}.toml")
         yield DocsLink("", "settings reference ↗", id="where")
 
     def on_resize(self, event: events.Resize) -> None:

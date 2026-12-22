@@ -23,9 +23,13 @@ def _read(home: Home) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+# choices that could not be written down, kept for as long as prehole runs
+_unsaved: dict[Path, Shell] = {}
+
+
 def shell_of(home: Home) -> Shell:
     """The shell to show text for: the one chosen last, else the one in use."""
-    chosen = _read(home).get("shell")
+    chosen = _unsaved.get(home.root) or _read(home).get("shell")
     if chosen in SHELLS:
         return Shell(chosen)
     here = current()
@@ -33,13 +37,15 @@ def shell_of(home: Home) -> Shell:
 
 
 def keep_shell(home: Home, shell: Shell) -> None:
-    # not being able to remember a choice is nobody's problem
+    # not being able to write a choice down is nobody's problem
+    _unsaved[home.root] = shell
     with contextlib.suppress(OSError):
         fd, temp = tempfile.mkstemp(dir=home.root, prefix=".", suffix=".tmp")  # mode 0600
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as file:
                 json.dump({**_read(home), "shell": shell.value}, file)
             os.replace(temp, home.root / "ui.json")  # noqa: PTH105
+            del _unsaved[home.root]
         except OSError:
             Path(temp).unlink(missing_ok=True)
             raise

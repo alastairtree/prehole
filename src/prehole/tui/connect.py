@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, cast
 
 from rich.text import Text
@@ -14,13 +17,15 @@ from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Static
 
-from prehole import shell, style
-from prehole.recipes import RECIPES, Recipe, missing_reads
+from prehole import DOCS_URL, shell, style
+from prehole.recipes import RECIPES, Recipe, missing_reads, needed_sign_in
 from prehole.secrets import Secrets
 from prehole.shell import Shell
 from prehole.store import StoreError
+from prehole.tls import AUTO_NAME, list_certs
 from prehole.tui import prefs
 from prehole.tui.dialogs import Confirm
+from prehole.tui.settings import DocsLink
 from prehole.tui.traffic import clean
 
 if TYPE_CHECKING:
@@ -37,6 +42,9 @@ SHELL_NAMES = {
     Shell.fish: "fish",
     Shell.dotenv: ".env",
 }
+_WSL_GUIDE = DOCS_URL + "guides/wsl-and-containers/#wsl-with-a-nat-network"
+_MODES = {"basic": "username and password", "header": "a key in a header"}
+_NO_PORT = "open it first: it picks its port when it opens"
 
 
 def recipe_with_tool(proxy: ProxyServer) -> Recipe | None:
@@ -45,11 +53,32 @@ def recipe_with_tool(proxy: ProxyServer) -> Recipe | None:
 
 
 def variables(proxy: ProxyServer, *, curl: bool = False) -> dict[str, str]:
-    """One view's variables: the tool's, or the general ones."""
+    """One view's variables: the tool's, or the general ones and the profile's own."""
     parts = proxy.client_vars()
     if recipe_with_tool(proxy) is None:
         return parts.shell  # the general ones, and any the profile adds itself
-    return parts.general if curl else parts.tool
+    if not curl and needed_sign_in(proxy.profile) is None:
+        return parts.tool
+    own = {n: v for n, v in parts.tool.items() if n in proxy.profile.client.env}
+    return {**own, **parts.general}
+
+
+def own_certificate(proxy: ProxyServer) -> str:
+    """The file a client must trust because prehole made the certificate itself, or ""."""
+    listen = proxy.profile.listen
+    if not listen.https:
+        return ""
+    if listen.cert == "auto":
+        return str(Path(proxy.home.certs / f"{AUTO_NAME}.pem").absolute())
+    # a certificate someone else signed is trusted, or not, as the system says
+    return next(
+        (
+            str(info.cert.absolute())
+            for info in list_certs(proxy.home)
+            if info.name == listen.cert and info.self_signed
+        ),
+        "",
+    )
 
 
 class Choice(Static):
@@ -124,6 +153,11 @@ class ConnectTab(VerticalScroll, can_focus=True):
     ConnectTab:focus {{ background-tint: 0%; }}
     ConnectTab #who {{ margin-top: 1; }}
     ConnectTab.-short #who {{ margin-top: 0; }}
+    ConnectTab #notice {{ color: {style.GOLD}; margin-bottom: 1; }}
+    ConnectTab.-short #notice {{ margin-bottom: 0; }}
+    ConnectTab.-narrow #choosers {{ layout: vertical; }}
+    ConnectTab #wsl {{ width: auto; color: {style.MUTED}; padding: 0 2; }}
+    ConnectTab #wsl:hover {{ color: {style.AMBER}; }}
     ConnectTab #to-settings {{ width: auto; }}
     ConnectTab #to-settings:hover {{ background: {style.RIM}; }}
     """
@@ -153,6 +187,7 @@ class ConnectTab(VerticalScroll, can_focus=True):
         self.revealed = False
         self.KEYS: Keys = self.PLAIN_KEYS
         self.curl = False  # show plain curl although there is a tool
+        self.system = os.name  # where this prehole runs, which the lines depend on
 
     @property
     def prehole(self) -> PreholeApp:
@@ -162,6 +197,7 @@ class ConnectTab(VerticalScroll, can_focus=True):
         return self
 
     def compose(self) -> ComposeResult:
+        yield Static(id="notice", markup=False)
         with Horizontal(id="choosers"):
             with Horizontal(id="view-chooser", classes="chooser"):
                 yield Static("show", classes="chooser-name")
@@ -171,7 +207,11 @@ class ConnectTab(VerticalScroll, can_focus=True):
                 yield Static("for", classes="chooser-name")
                 for kind, label in SHELL_NAMES.items():
                     yield Choice("shell", kind.value, label)
-        for what, key in (("vars", "c"), ("set", "s"), ("run", "r"), ("exec", "e")):
+        yield Snippet("vars", "c")
+        yield DocsLink(
+            "", "in WSL's default network 127.0.0.1 is not Windows: see the guide ↗", id="wsl"
+        )
+        for what, key in (("set", "s"), ("run", "r"), ("exec", "e")):
             yield Snippet(what, key)
         yield Static(id="who", markup=False)
         yield ToSettings("Change the local prehole security in settings (5).", id="to-settings")
@@ -179,18 +219,23 @@ class ConnectTab(VerticalScroll, can_focus=True):
     def on_mount(self) -> None:
         self.refresh_view()
 
-    def on_resize(self) -> None:
+    def on_resize(self, event: events.Resize) -> None:
         self.set_class(self.app.size.height < 30, "-short")
+        self.set_class(event.size.width < 76, "-narrow")  # the choosers no longer fit on a line
 
     def refresh_view(self) -> None:
         proxy = self.prehole.supervisor.proxies.get(self.slug)
         if proxy is None or not self.query("#to-settings"):
             return
         recipe = recipe_with_tool(proxy)
-        self.KEYS = self.TOOL_KEYS if recipe else self.PLAIN_KEYS
-        curl = self.curl or recipe is None
+        # the tool's lines cannot work behind another local sign-in, so curl's are shown
+        needed = needed_sign_in(proxy.profile) if recipe else None
+        chosen = recipe is not None and needed is None
+        self.KEYS = self.TOOL_KEYS if chosen else self.PLAIN_KEYS
+        curl = self.curl or not chosen
         kind = prefs.shell_of(self.prehole.store.home)
-        self.query_one("#view-chooser").display = recipe is not None
+        self.query_one("#view-chooser").display = chosen
+        self._show_notice(proxy, recipe, needed)
         for choice in self.query(Choice):
             if choice.group == "shell":
                 choice.choose(choice.value == kind)
@@ -199,7 +244,24 @@ class ConnectTab(VerticalScroll, can_focus=True):
                 choice.choose((choice.value == "curl") == curl, name)
         self._show_variables(proxy, recipe, curl, kind)
         self._show_commands(proxy, recipe, curl, kind)
+        self.query_one("#wsl").display = shell.beside_windows(kind, self.system)
         self._show_who(proxy)
+
+    def _show_notice(
+        self, proxy: ProxyServer, recipe: Recipe | None, needed: tuple[str, str] | None
+    ) -> None:
+        lines = []
+        if recipe and needed:
+            mode, header = needed
+            what = f"“{_MODES[mode]}”"
+            if mode == proxy.profile.local_auth.mode:
+                what = f"the key header “{header}”"
+            lines.append(f"{recipe.tool} needs {what}: set it in settings (5). This is curl.")
+        if not proxy.port:
+            lines.append(f"{_NO_PORT}.")
+        notice = self.query_one("#notice", Static)
+        notice.display = bool(lines)
+        notice.update("\n".join(lines))
 
     def _show_variables(
         self, proxy: ProxyServer, recipe: Recipe | None, curl: bool, kind: Shell
@@ -223,32 +285,43 @@ class ConnectTab(VerticalScroll, can_focus=True):
         box = self.query_one("#vars", Snippet)
         box.update(out)
         box.copies = "".join(line + "\n" for line in shell.assignments(env, kind))
+        own = any(name in proxy.profile.client.env for name in env)
         if recipe and not curl:
-            box.border_title = f" {recipe.tool} variables, from the {recipe.title} recipe "
-        elif recipe is None and proxy.client_vars().tool:
-            box.border_title = " general prehole variables, and this profile's own "
+            title = f"{recipe.tool} variables, from the {recipe.title} recipe"
+            title += " and this profile" if own else ""
         else:
-            box.border_title = " general prehole variables "
+            title = "general prehole variables" + (", and this profile's own" if own else "")
+        box.border_title = f" {title} "
 
     def _show_commands(
         self, proxy: ProxyServer, recipe: Recipe | None, curl: bool, kind: Shell
     ) -> None:
+        windows = shell.beside_windows(kind, self.system)
         for box in self.query(Snippet):
             box.display = box.what == "vars" or kind is not Shell.dotenv  # a file runs nothing
+            if not proxy.port:  # exec starts one of its own, and so knows its port
+                box.display = box.display and box.what == "exec"
+            if box.what == "exec" and curl and windows:
+                box.display = False  # Windows would run it, and has no sh
         if kind is Shell.dotenv:
             return
         mode, header = proxy.profile.local_auth.mode, proxy.profile.local_auth.header
+        once = "or in one go, nothing to set first"
         if recipe and not curl:
             run = shell.tool_line(recipe.example, kind)
-            go = shell.exec_line(self.slug, recipe.exec_example, kind)
+            go = shell.exec_line(self.slug, recipe.exec_example, kind, self.system)
+            if windows:
+                once = "or in one go, with the program installed on Windows"
         else:
-            run = shell.curl_line(mode, header, kind)
-            go = shell.curl_exec(self.slug, mode, header, kind)
+            trust = {"cacert": own_certificate(proxy), "system": self.system}
+            run = shell.curl_line(mode, header, kind, **trust)
+            go = shell.curl_exec(self.slug, mode, header, kind, **trust)
+        set_line = shell.set_all(self.slug, kind, shell.current(system=self.system), self.system)
         prompt = "> " if kind is Shell.powershell else "$ "
         for what, title, command in (
-            ("set", "set them all in this shell", shell.set_all(self.slug, kind, shell.current())),
+            ("set", "set them all in this shell", set_line),
             ("run", "then run (needs the variables above)", run),
-            ("exec", "or in one go, nothing to set first", go),
+            ("exec", once, go),
         ):
             box = self.query_one(f"#{what}", Snippet)
             box.border_title = f" {title} "
@@ -281,7 +354,13 @@ class ConnectTab(VerticalScroll, can_focus=True):
 
     def _copy(self, what: str) -> None:
         box = self.query_one(f"#{what}", Snippet)
-        if not box.display or not self.prehole.supervisor.proxies.get(self.slug):
+        proxy = self.prehole.supervisor.proxies.get(self.slug)
+        if proxy is None:
+            return
+        if not proxy.port and what != "exec":
+            self.notify(_NO_PORT, severity="warning")
+            return
+        if not box.display:
             return
         named = {"vars": "connection settings", "set": "line"}.get(what, "command")
         self.prehole.copy(box.copies, named)
@@ -313,6 +392,12 @@ class ConnectTab(VerticalScroll, can_focus=True):
         else:
             self.curl = message.value == "curl"
             self.refresh_view()
+
+    def on_docs_link_asked(self, event: DocsLink.Asked) -> None:
+        from prehole.tui.app import _browse  # here: app.py imports the screens
+
+        self.notify(_WSL_GUIDE, title="the WSL guide", timeout=8, markup=False)
+        self.app.run_worker(partial(_browse, _WSL_GUIDE), thread=True, exit_on_error=False)
 
     async def on_to_settings_clicked(self) -> None:
         await self.screen.run_action("tab('settings')")
