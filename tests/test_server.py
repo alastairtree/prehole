@@ -7,8 +7,8 @@ import gzip
 import json
 import os
 import socket
-import sys
 import ssl
+import sys
 
 import aiohttp
 import pytest
