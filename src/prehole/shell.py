@@ -113,4 +113,6 @@ def curl(words: Iterable[str], body: str, shell: Shell) -> str:
         return line
     write = f"[IO.File]::WriteAllText($f, {quote(body, shell)})"
     send = f'{line} --data-binary "@$f"'
-    return f"& {{ $f = New-TemporaryFile; try {{ {write}; {send} }} finally {{ Remove-Item $f }} }}"
+    # .NET's own calls, as cmdlets go missing when one PowerShell is started from the other
+    make, drop = "$f = [IO.Path]::GetTempFileName()", "[IO.File]::Delete($f)"
+    return f"& {{ {make}; try {{ {write}; {send} }} finally {{ {drop} }} }}"
