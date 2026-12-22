@@ -20,6 +20,7 @@ Now on PyPI: `uv tool install prehole`.
 - `prehole env --host` and `--shell docker`, for tools on the other side of WSL or in a container.
 - A long backend address in *settings* is no longer hidden by a scroll bar.
 - Field notes are now the prehole exploration guide.
+- An imported profile can no longer set a variable to an address that is not the proxy's own.
 - Variables from a recipe are no longer copied into the profile, so they keep up with prehole.
 
 ## 0.2.0

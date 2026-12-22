@@ -164,7 +164,7 @@ REPORTS_URL = "{url}"
 
 A [recipe](../guides/tools.md) brings variables of its own, such as `GITHUB_API_URL`. They are not in the file, so
 they stay up to date with prehole. A value here replaces the recipe's one, and an empty one (`GITHUB_API_URL = ""`)
-leaves it out. `prehole show NAME` lists them all.
+leaves it out, and `prehole exec` then removes one of your own by that name too. `prehole show NAME` lists them all.
 
 ## Sharing
 

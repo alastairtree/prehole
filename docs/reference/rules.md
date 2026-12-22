@@ -41,16 +41,17 @@ read_only_allow = ["GRAPHQL /graphql"]
 
 In read-only mode a `POST` to that path then goes through only if its body holds nothing but
 GraphQL **queries**. The GitHub recipe sets this up, so most `gh` commands work read-only.
-(A profile made before prehole 0.3.0 does not have the line: add it yourself.)
+(A profile made before prehole 0.3.0 does not have the line. The *rules* tab offers to add it.)
 
 It is strict, and refuses whatever it cannot be sure of:
 
 - a `mutation` or `subscription`, alone or beside a query;
-- a body that is not plain `application/json` in UTF-8, is compressed, or is over 1 MB;
+- a body that is not plain `application/json` in UTF-8, is compressed, or is over 256 kB;
 - a URL with a query string, as some servers read the query from there;
 - repeated keys, or keys other than `query`, `variables`, `operationName` and an empty
   `extensions` (so no persisted queries);
-- control characters, or anything that two GraphQL servers might read differently.
+- block strings (`"""`) and control characters, which GraphQL servers read in different ways;
+- an `operationName` that is not one of the queries.
 
 A batch passes if every item does. `GRAPHQL` works only in `read_only_allow`; the `deny` and
 `allow` lists see an ordinary `POST`. An ordinary `POST /graphql` in `read_only_allow` still lets

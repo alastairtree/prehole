@@ -163,7 +163,7 @@ does not arrive, paste the address the browser ended up at into prehole.
 | `connection refused` | Nothing listens on that address. On a NAT network: is *other machines* on, and is it the host's address and not `127.0.0.1`? |
 | It hangs, then times out | The Windows firewall. See step 2 [above](#wsl-with-a-nat-network) |
 | `401` from prehole | It arrived, without the right local credentials. Run the `prehole env` line again |
-| `421` from prehole | It arrived under a name prehole does not take for this machine. Turn *other machines* on |
+| `421` from prehole | It arrived under a name prehole does not take for this machine. Turn *other machines* on. Or the tool has this proxy as its `HTTP_PROXY` and asked it for another server |
 | `prehole.exe: command not found` | Windows programs are not on WSL's `PATH`. `%UserProfile%\.local\bin\prehole.exe` is where uv puts it |
 
 Microsoft's page on

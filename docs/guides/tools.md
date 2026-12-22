@@ -38,9 +38,13 @@ between the tool and plain `curl`, and ++o++ to the next shell.
 `gh` has no setting for another address on plain HTTP. In a shell set up with `prehole env`, only `gh api` with a full address,
 as above, goes through prehole. Every other command would go to GitHub itself, with a key that GitHub refuses.
 
-`prehole exec` can do more, because it sets things for one command only: `gh repo view`, `gh pr list -R owner/repo`,
-`gh issue create` and the rest all go through prehole. It sets `HTTP_PROXY` and `GH_HOST` for that command, so in a
-clone, name the repository with `-R`.
+`prehole exec github -- gh ...` can do more, because it sets things for `gh` alone: `gh repo view`, `gh pr list -R owner/repo`,
+`gh issue create` and the rest all go through prehole. It sets `HTTP_PROXY` and `GH_HOST`, so in a
+clone, name the repository with `-R`. The proxy must listen on plain http, or `gh` has to trust its certificate.
+
+Any other command, such as `prehole exec github -- claude`, gets only the variables in the table, because `HTTP_PROXY` would
+break its other calls. A `GH_TOKEN` of your own is kept from it. In there, `gh api "$GITHUB_API_URL/user"` works, and so
+does `prehole exec github -- gh ...`.
 
 ### Read-only
 

@@ -177,6 +177,11 @@ the recipe's, are only for `prehole exec`: they reach too far for a whole shell,
 does. `ProxyServer.client_vars()` keeps tool, general (`PREHOLE_*`) and exec-only ones apart.
 `prehole env` prints the first two.
 
+A recipe's exec variables are set only when the command is the recipe's own tool, as `HTTP_PROXY` would break whatever else
+runs under `exec`. For any other command, the person's own value of an exec variable that carries a credential is taken away.
+So is that of a variable the profile empties. A request with a whole URL that is not this proxy's address gets a `421`: a tool
+that has prehole as its HTTP proxy must not send another server's data to the backend.
+
 When the exec variables make the proxy the command's `HTTP_PROXY`, `localhost` entries are taken
 out of its `NO_PROXY`: they cover `*.localhost`, and would send the tool straight past prehole.
 
