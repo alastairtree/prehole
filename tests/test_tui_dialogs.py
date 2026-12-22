@@ -19,6 +19,7 @@ from prehole.secrets import Secrets
 from prehole.store import Store
 from prehole.tui.app import PreholeApp
 from prehole.tui.dialogs import AskSecrets, Confirm, ImportProfile, Info, SignIn
+from prehole.tui.where import WhereAmI
 
 SIZE = (120, 36)
 
@@ -256,3 +257,24 @@ async def test_dialogs_draw_outside_text_harmlessly(store):
         shown.append(str(app.screen.query_one(".dialog").border_title))
         assert all("\x1b" not in s and "\u202e" not in s for s in shown)
         assert "[/red]" in shown[-1]
+
+
+@pytest.mark.parametrize("name", ["Confirm", "SignIn", "AskSecrets", "ImportProfile", "WhereAmI"])
+@pytest.mark.parametrize("turns", range(4))
+async def test_a_dialog_can_be_taken_away_while_it_opens(store, name, turns):
+    store.create(Profile(name="a", url="http://127.0.0.1:9"), slug="a")
+    dialog = {
+        "Confirm": lambda: Confirm("sure?", "really", "yes"),
+        "SignIn": lambda: SignIn("a"),
+        "AskSecrets": lambda: AskSecrets("a", ["key"]),
+        "ImportProfile": ImportProfile,
+        "WhereAmI": WhereAmI,
+    }[name]()
+    async with running(store) as (app, pilot):
+        surface = app.screen
+        app.push_screen(dialog)
+        for _ in range(turns):
+            await asyncio.sleep(0)
+        app.pop_screen()
+        await pilot.pause()
+        assert app.screen is surface

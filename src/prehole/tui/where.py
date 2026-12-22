@@ -192,7 +192,9 @@ class WhereAmI(ModalScreen[None]):
 
     def on_mount(self) -> None:
         self.set_class(self.app.size.height < 26, "short")
-        next(row for row in self.query(Level) if row.here).focus()
+        for row in self.query(Level):  # none when it was taken away while it was opening
+            if row.here:
+                row.focus()
 
     def action_step(self, by: int) -> None:
         rows = [row for row in self.query(Level) if row.can_focus]

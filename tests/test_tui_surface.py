@@ -224,8 +224,14 @@ async def test_duplicate_and_remove_with_a_question(store, backend):
         assert store.slugs() == ["alpha", "alpha-copy"]
 
         await pilot.press("delete")
-        await until(pilot, lambda: type(app.screen).__name__ == "Confirm" and app.focused)
-        await pilot.click("#yes")
+        await until(
+            pilot,
+            lambda: (
+                isinstance(app.screen, Confirm)
+                and any(button.region.size for button in app.screen.query("#yes"))
+            ),
+        )
+        assert await pilot.click("#yes")
         await until(pilot, lambda: store.slugs() == ["alpha"])
         await until(pilot, lambda: len(screen.query(ProxyCard)) == 1)
         await until(pilot, lambda: getattr(screen.focused, "slug", "") == "alpha")
@@ -265,8 +271,14 @@ async def test_a_broken_file_is_shown_and_can_be_removed(store):
         await until(pilot, lambda: bool(app.screen.query(BrokenCard)))
         app.screen.query_one(BrokenCard).focus()
         await pilot.press("delete")
-        await until(pilot, lambda: type(app.screen).__name__ == "Confirm" and app.focused)
-        await pilot.click("#yes")
+        await until(
+            pilot,
+            lambda: (
+                isinstance(app.screen, Confirm)
+                and any(button.region.size for button in app.screen.query("#yes"))
+            ),
+        )
+        assert await pilot.click("#yes")
         await until(pilot, lambda: not store.slugs())
         await until(pilot, lambda: surface_of(app).query_one("#first").display)
 

@@ -49,6 +49,18 @@ async def until(pilot, condition, timeout: float = 5) -> None:
         await pilot.pause(0.05)
 
 
+async def say_yes(pilot, app: PreholeApp) -> None:
+    """Press yes in the question that is coming, once the button is on the screen."""
+    await until(
+        pilot,
+        lambda: (
+            isinstance(app.screen, Confirm)
+            and any(button.region.size for button in app.screen.query("#yes"))
+        ),
+    )
+    assert await pilot.click("#yes")
+
+
 async def dug(pilot, app: PreholeApp, slug: str, tab: str = "traffic") -> None:
     app.dig(slug, tab)
     await until(pilot, lambda: isinstance(app.screen, Dig) and app.screen.query(DepthBar))
@@ -143,8 +155,7 @@ async def test_climbing_asks_before_losing_what_cannot_be_saved(store):
         await pilot.press("escape")  # stay
         await until(pilot, lambda: app.screen is dig)
         await click_header(pilot, app, "surface")
-        await until(pilot, lambda: isinstance(app.screen, Confirm))
-        await pilot.click("#yes")
+        await say_yes(pilot, app)
         await until(pilot, lambda: isinstance(app.screen, Surface))
         assert store.load("alpha").url == BACKEND
 
@@ -438,7 +449,7 @@ async def test_esc_asks_before_losing_a_typed_secret(store):
         await pilot.press("escape")
         await until(pilot, lambda: isinstance(app.screen, Confirm) and app.screen.query("#yes"))
         assert "sekret" not in str(app.screen.detail)
-        await pilot.click("#yes")
+        await say_yes(pilot, app)
         await until(pilot, lambda: isinstance(app.screen, Surface))
 
 
@@ -455,8 +466,7 @@ async def test_the_wizard_asks_only_when_something_was_filled_in(store):
         await until(pilot, lambda: isinstance(app.screen, Wizard) and app.focused is not None)
         await pilot.press(*"http://127.0.0.1:9")
         await click_header(pilot, app, "surface")
-        await until(pilot, lambda: isinstance(app.screen, Confirm) and app.screen.query("#yes"))
-        await pilot.click("#yes")
+        await say_yes(pilot, app)
         await until(pilot, lambda: isinstance(app.screen, Surface))
 
 

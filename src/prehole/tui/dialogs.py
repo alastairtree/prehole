@@ -120,6 +120,13 @@ class Dialog(ModalScreen[Result], Generic[Result]):
     def contents(self) -> ComposeResult:
         yield from ()
 
+    def on_mount(self) -> None:
+        if not self.answered:  # else it was taken away while it was opening, and holds nothing
+            self.opened()
+
+    def opened(self) -> None:
+        """Give something the focus, and start whatever the dialog is for."""
+
 
 class Confirm(Dialog[bool]):
     """Yes or no, with no on the focus: enter only says yes once someone has moved to it."""
@@ -143,7 +150,7 @@ class Confirm(Dialog[bool]):
             yield Button("cancel", id="no", compact=True)
             yield Button(Text(clean(self.yes)), id="yes", compact=True)
 
-    def on_mount(self) -> None:
+    def opened(self) -> None:
         self.query_one("#no", Button).focus()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -220,7 +227,7 @@ class SignIn(Dialog[bool]):
             hints(("c", "copy the address"), ("tab", "paste"), ("esc", "cancel")), classes="hints"
         )
 
-    def on_mount(self) -> None:
+    def opened(self) -> None:
         for widget in ("#waiting", "#retry-row"):
             self.query_one(widget).display = False
         self._begin()
@@ -345,7 +352,7 @@ class AskSecrets(Dialog[bool]):
         yield Static(id="problem")
         yield Static(hints(("enter", "save"), ("esc", "later")), classes="hints")
 
-    def on_mount(self) -> None:
+    def opened(self) -> None:
         self.query_one("#secret-0", Input).focus()
 
     async def on_input_submitted(self) -> None:
@@ -387,7 +394,7 @@ class ImportProfile(Dialog[str | None]):
         yield Static(id="summary", classes="gap")
         yield Static(hints(("enter", "import"), ("esc", "cancel")), classes="hints")
 
-    def on_mount(self) -> None:
+    def opened(self) -> None:
         self.query_one("#source", Input).focus()
 
     def _read(self, source: str) -> Profile:
