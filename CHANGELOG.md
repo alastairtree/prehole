@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0
+
+Now on PyPI: `uv tool install prehole`.
+
+- The *connect* tab shows the variables and commands for a recipe's own tool (`gh`, `prefect`, `claude`, ...) or for plain
+  `curl`, in the shell you choose: PowerShell, bash / zsh, fish or `.env`. The line that sets up a whole shell is there too.
+- The whole `gh` CLI works through `prehole exec`, also in read-only mode: a GraphQL request passes there only when all it does is
+  read. The rule for it, `GRAPHQL /graphql`, works for any GraphQL API.
+- When every proxy is shut, so is the hole.
+- The level indicator says what it is, and opens a map of where you are. Breadcrumbs can be clicked.
+- *Backend credentials* and *backend sign-in* say what they are for, and how they differ from the local ones.
+- Every setting leads to its place in the docs, and every place in the docs says where the setting is in the terminal.
+- Clear a proxy's logs from the traffic tab, or with `prehole logs NAME --clear`.
+- Full colour in WSL, and a hole drawn for 256 colours where there are no more than that.
+- `prehole` answers at once when it starts.
+- Guides for [Windows, WSL and dev containers](https://alastairtree.github.io/prehole/guides/wsl-and-containers/) and for
+  [GitHub, OpenAI and Anthropic](https://alastairtree.github.io/prehole/guides/tools/).
+- `prehole env --host` and `--shell docker`, for tools on the other side of WSL or in a container.
+- Field notes are now the prehole exploration guide.
+- Variables from a recipe are no longer copied into the profile, so they keep up with prehole.
+
 ## 0.2.0
 
 The terminal. Run `prehole`.

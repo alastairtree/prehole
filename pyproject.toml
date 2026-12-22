@@ -1,6 +1,6 @@
 [project]
 name = "prehole"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local API proxies that handle the hard auth, show you every call, and keep tools on a short leash."
 readme = "README.md"
 license = "BSD-3-Clause"

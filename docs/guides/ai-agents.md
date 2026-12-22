@@ -38,6 +38,8 @@ Afterwards the access log has the lot:
 prehole logs github --denied
 ```
 
+`prehole logs github --clear` deletes them when you are done.
+
 Turn on full capture to keep bodies too, as a HAR file that browser developer tools can open:
 
 ```bash

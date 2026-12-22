@@ -53,6 +53,7 @@ nav:
   - Guides:
       - The terminal: guides/terminal.md
       - Prefect behind single sign-on: guides/prefect.md
+      - GitHub, OpenAI, Anthropic: guides/tools.md
       - AI agents: guides/ai-agents.md
       - Windows, WSL and containers: guides/wsl-and-containers.md
   - Reference:
