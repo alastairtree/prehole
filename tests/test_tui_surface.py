@@ -617,3 +617,15 @@ async def test_quitting_asks_about_what_cannot_be_saved(store, backend, tab):
         await until(pilot, lambda: isinstance(app.screen, Confirm))
         await pilot.press("ctrl+q")  # and mean it
         await until(pilot, lambda: not app.is_running)
+
+
+async def test_many_timers_leave_threads_for_others_and_end(store, backend):
+    """On Windows each used to hold a thread of the pool that also looks up hosts."""
+    add(store, "Alpha", backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.focused, ProxyCard))
+        for _ in range(60):
+            app.set_interval(30, lambda: None)
+        await pilot.pause()
+        assert await asyncio.wait_for(asyncio.to_thread(lambda: "ran"), 5) == "ran"

@@ -6,9 +6,11 @@ import asyncio
 import gc
 import inspect
 import os
+import sys
 from importlib import import_module
 from typing import ClassVar
 
+from textual import timer as textual_timer
 from textual.app import App
 from textual.message_pump import MessagePump
 from textual.screen import Screen
@@ -53,6 +55,12 @@ THEME = Theme(
         "scrollbar-background-active": style.BG,
     },
 )
+
+
+if sys.platform == "win32":
+    # Textual's own sleep holds a pool thread for every timer there, and one more to cancel it:
+    # with many timers, looking up a host waits for them, and quitting could hang for ever
+    textual_timer.sleep = asyncio.sleep
 
 
 async def _handled(node: MessagePump) -> None:

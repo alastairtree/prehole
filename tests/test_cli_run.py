@@ -188,7 +188,8 @@ def test_exec_passes_signals_on(backend, sig):
     script = (
         "import signal, sys, time\n"
         f"signal.signal({int(sig)}, lambda *_: sys.exit(5))\n"
-        "print('ready', flush=True)\ntime.sleep(30)\n"
+        # short sleeps: Python can miss a signal that comes just as a long one begins
+        "print('ready', flush=True)\nfor _ in range(600): time.sleep(0.05)\n"
     )
     # its own session: no terminal that would have delivered the signal to the child already
     with Running("exec", "p", "--", sys.executable, "-c", script) as running:
