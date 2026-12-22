@@ -425,6 +425,21 @@ class Heading(Widget):
         return Columns(max(0, self.size.width - 1), self.note).heading()
 
 
+def clear_warning(name: str, found: reader.Summary) -> str:
+    """Exactly what clearing is about to take away."""
+    if not found.files or found.oldest is None:
+        return f"{name} has no log files. This empties the list and starts the counters again."
+    oldest = f"{found.oldest.day} {found.oldest:%B}"
+    if found.oldest.year != date.today().year:
+        oldest += f" {found.oldest.year}"
+    files = "1 file" if found.files == 1 else f"{found.files} files"
+    return (
+        f"Deletes every log and full capture of {name}, {files}, "
+        f"{style.human_bytes(found.bytes)}, back to {oldest}. The counters start again.\n"
+        "This cannot be undone."
+    )
+
+
 class Days(ModalScreen[date | str | None]):
     """Pick a day from the logs."""
 
@@ -474,6 +489,7 @@ class TrafficTab(Vertical):
         Binding("slash", "filter", "filter"),
         Binding("h", "history", "another day"),
         Binding("f", "follow", "follow the newest"),
+        Binding("X", "clear", "clear the logs"),
         Binding("escape", "back", "back", show=False),
     ]
     LIVE_KEYS: ClassVar[Keys] = [
@@ -661,6 +677,50 @@ class TrafficTab(Vertical):
 
     def action_follow(self) -> None:
         self.table.follow_again()
+
+    def action_clear(self) -> None:
+        from prehole.tui.dialogs import Confirm
+
+        proxy = self.prehole.supervisor.proxies.get(self.slug)
+        if proxy is None:
+            return
+        try:
+            found = reader.summary(self.prehole.store.home, self.slug)
+        except OSError:
+            self.notify("the logs cannot be read", severity="warning")
+            return
+        if not (found.files or proxy.history or proxy.stats.total):
+            self.notify("nothing to clear", timeout=2)
+            return
+
+        async def answer(yes: bool | None) -> None:
+            if yes:
+                self.run_worker(self.clear_logs(), group="clear")
+
+        detail = clear_warning(clean(proxy.profile.name), found)
+        self.app.push_screen(Confirm("clear the logs", detail, "clear"), answer)
+
+    async def clear_logs(self) -> None:
+        try:
+            cleared = await self.prehole.supervisor.clear_logs(self.slug)
+        except KeyError:
+            return  # removed while the question was up
+        except OSError as error:
+            why = error.strerror or type(error).__name__
+            self.notify(f"the logs were not cleared: {why}", markup=False, severity="error")
+            cleared = None
+        # news still waiting from before would bring old rows back
+        self.prehole.catch_up()
+        if self.query(TrafficList):
+            self.go_live()
+            cast("DepthScreen", self.screen).refresh_keys()
+        if cleared is None:
+            return
+        if cleared.left:
+            stayed = clean(", ".join(cleared.left))
+            self.notify(f"could not delete {stayed}", markup=False, severity="warning", timeout=8)
+        else:
+            self.notify("logs cleared", timeout=2)
 
     def back(self) -> bool:
         """Undo one thing: the filter, then the history view. False if there was nothing to."""

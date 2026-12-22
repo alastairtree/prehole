@@ -131,6 +131,10 @@ class PreholeApp(App[None]):
                 if about_proxies:
                     screen.refresh_bar()
 
+    def catch_up(self) -> None:
+        """Hand the screens the news still waiting, before they are drawn afresh."""
+        self._deliver()
+
     async def on_unmount(self) -> None:
         gc.unfreeze()
         await self.supervisor.close()

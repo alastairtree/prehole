@@ -8,12 +8,14 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from ..auth.base import Authenticator, NoAuth
-from ..logs.writer import TrafficLog
+from ..logs.writer import Cleared, TrafficLog
 from ..profile import Profile
 from ..secrets import Secrets
 from ..store import Broken, Store
 from .events import Bus, Event, EventKind
+from .exchange import Retention
 from .server import ProxyServer, ProxyState
+from .stats import Stats
 
 _POLL = 1.0
 
@@ -199,6 +201,23 @@ class Supervisor:
         if log := self._logs.pop(slug, None):
             await log.close()
         self._announce(slug, "removed")
+
+    async def clear_logs(self, slug: str) -> Cleared:
+        """Delete a proxy's logs and forget what it has seen; what is in flight carries on."""
+        async with self._lock:  # a proxy being replaced must not take the old history along
+            if slug not in self.proxies:
+                raise KeyError(slug)
+            proxy = self.proxies[slug]
+            # queued and forgotten in one step, so no exchange falls in between
+            done = self._logs[slug].clear()
+            running = [e for e in proxy.history if not e.done]
+            proxy.history.clear()
+            proxy.history.extend(running)
+            proxy.stats = Stats()
+            proxy.stats.active = len(proxy.active)
+            proxy.retention = Retention(count=proxy.history.maxlen or 0)
+            self._announce(slug, "logs cleared")
+        return await done
 
     async def enable(self, slug: str) -> None:
         await self._set_enabled(slug, True)

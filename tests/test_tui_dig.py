@@ -10,16 +10,19 @@ import aiohttp
 import pytest
 from aiohttp import web
 from fake_idp import FakeIdP
-from textual.widgets import Input, Static, TabbedContent, TextArea
+from textual.widgets import Input, Static, Tab, TabbedContent, TextArea
 
+from prehole import DOCS_URL
 from prehole.auth.login import login
 from prehole.engine.events import Exchange
+from prehole.logs import reader
 from prehole.paths import Home
 from prehole.profile import Headers, LocalAuth, OAuth, Policy, Profile
 from prehole.store import Store
 from prehole.tui.app import PreholeApp
 from prehole.tui.base import KeyBar
 from prehole.tui.connect import HIDDEN, ConnectTab
+from prehole.tui.dialogs import Confirm
 from prehole.tui.dig import Dig
 from prehole.tui.request import Request
 from prehole.tui.settings import Field, SettingsTab
@@ -158,7 +161,6 @@ async def test_history_is_read_from_the_log(store, backend):
     async with app.run_test(size=(120, 36)) as pilot:
         await dug(app, pilot, slug)
         await call(app, slug, ("GET", "/api/logged"))
-        from prehole.logs import reader
 
         await until(pilot, lambda: reader.har_entries(store.home, slug))
         await pilot.press("h")
@@ -290,3 +292,141 @@ async def test_sign_in_tab_shows_refreshes_and_signs_out(store):
             await until(pilot, lambda: store.secrets(slug).token is None)
             await until(pilot, lambda: "sign-in needed" in text_of(app, "#card"))
             assert screen.query_one(TabbedContent).active == "signin"
+
+
+async def test_clearing_the_logs_asks_then_empties_everything(store, backend):
+    slug = add(store, backend, logging={"bodies": True})
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await dug(app, pilot, slug)
+        await pilot.press("X")
+        assert isinstance(app.screen, Dig)  # nothing to clear, nothing to ask
+        await call(app, slug, ("GET", "/api/a"), ("GET", "/api/b"))
+        await until(pilot, lambda: reader.summary(store.home, slug).files == 2)
+        await until(pilot, lambda: len(shown(app)) == 2)
+
+        await pilot.press("X")
+        await until(pilot, lambda: isinstance(app.screen, Confirm))
+        said = cast("Confirm", app.screen).detail
+        assert "log and full capture of Echo, 2 files" in said and "cannot be undone" in said
+        await pilot.press("enter")  # no has the focus
+        await until(pilot, lambda: isinstance(app.screen, Dig))
+        assert reader.summary(store.home, slug).files == 2
+
+        await pilot.press("X")
+        await until(pilot, lambda: isinstance(app.screen, Confirm))
+        await pilot.press("tab", "enter")
+        proxy = app.supervisor.proxies[slug]
+        await until(pilot, lambda: isinstance(app.screen, Dig) and not shown(app))
+        await until(pilot, lambda: reader.summary(store.home, slug).files == 0)
+        assert not proxy.history and proxy.stats.total == 0 and not proxy.stats.by_method
+        assert "waiting for the first request" in text_of(app, "#summary")
+
+        await call(app, slug, ("GET", "/api/c"))
+        await until(pilot, lambda: shown(app) == ["GET /api/c"])
+        assert proxy.stats.total == 1
+
+
+async def test_what_is_in_flight_survives_a_clear(store):
+    release = asyncio.Event()
+
+    async def slow(request: web.Request) -> web.Response:
+        await release.wait()
+        return web.Response(text="ok")
+
+    app_ = web.Application()
+    app_.router.add_route("*", "/{path:.*}", slow)
+    runner = web.AppRunner(app_)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    slug = add(store, f"http://127.0.0.1:{runner.addresses[0][1]}")
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await dug(app, pilot, slug)
+        task = asyncio.create_task(call(app, slug, ("GET", "/api/slow")))
+        proxy = app.supervisor.proxies[slug]
+        await until(pilot, lambda: proxy.active)
+        await app.supervisor.clear_logs(slug)
+        assert len(proxy.history) == 1 and proxy.stats.active == 1
+        release.set()
+        await task
+        await until(pilot, lambda: reader.access_entries(store.home, slug))
+        assert proxy.stats.total == 1 and proxy.stats.active == 0
+    await runner.cleanup()
+
+
+async def test_settings_lead_to_the_docs(store, backend, monkeypatch):
+    opened: list[str] = []
+    monkeypatch.setattr("webbrowser.open", lambda url: opened.append(url) or True)
+    slug = add(store, backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        screen = await dug(app, pilot, slug, "settings")
+        page = DOCS_URL + "reference/configuration/"
+        await pilot.press("k")
+        await until(pilot, lambda: opened == [page])
+
+        fields = {f.setting.path: f for f in screen.query(Field)}
+        fields["listen.external"].query_one(Toggle).focus()
+        await until(pilot, lambda: "listen.external" in text_of(app, "#where"))
+        await pilot.press("k")
+        await until(pilot, lambda: opened[-1] == page + "#listen-external")
+
+        box = fields["name"].query_one(Input)
+        box.focus()
+        await pilot.press("k")  # typed, not a command
+        assert box.value.count("k") == 1 and len(opened) == 2
+        await pilot.press("f1")
+        await until(pilot, lambda: opened[-1] == page + "#name")
+
+        await pilot.click("#where")
+        await until(pilot, lambda: len(opened) == 4 and opened[-1] == page + "#name")
+
+
+async def test_tables_are_edited_a_line_each(store, backend):
+    slug = add(store, backend, client={"env": {"A_URL": "{url}"}})
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        screen = await dug(app, pilot, slug, "settings")
+        fields = {f.setting.path: f for f in screen.query(Field)}
+        box = fields["client.env"].query_one(TextArea)
+        assert box.text == "A_URL={url}"
+        box.focus()
+        box.text = "A_URL={url}\nB=a=b ;; c\n"
+        await pilot.press("tab")
+        await until(pilot, lambda: len(store.load(slug).client.env) == 2)
+        assert store.load(slug).client.env == {"A_URL": "{url}", "B": "a=b ;; c"}
+
+        box.focus()
+        box.text = "not a pair"
+        await pilot.press("ctrl+s")
+        help_ = fields["client.env"].query_one(".help", Static)
+        await until(pilot, lambda: "line 1" in str(help_.render()))
+        assert "line 1" in str(help_.render()) and len(store.load(slug).client.env) == 2
+        assert "extra variables" in str(await screen.query_one(SettingsTab).save_pending())
+        box.text = "BAD NAME=x"
+        await pilot.press("ctrl+s")
+        await until(pilot, lambda: "letters" in str(help_.render()))
+
+        headers = fields["headers.set"].query_one(TextArea)
+        headers.focus()
+        headers.text = "X-One: {secret:a}\nX-Two=2: two"
+        await pilot.press("escape")
+        await until(pilot, lambda: len(store.load(slug).headers.set) == 2)
+        assert store.load(slug).headers.set == {"X-One": "{secret:a}", "X-Two": "2: two"}
+
+
+async def test_the_third_tab_says_whose_credentials_these_are(store, backend):
+    slug = add(store, backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(80, 24)) as pilot:
+        screen = await dug(app, pilot, slug, "signin")
+        assert "adds nothing to requests" in text_of(app, "#about")
+        assert "add headers" in text_of(app, "#about")
+        tabs = [str(tab.label) for tab in screen.query(Tab)]
+        assert "3 backend credentials" in tabs
+        assert max(tab.region.right for tab in screen.query(Tab)) <= 80
+        app.supervisor.proxies[slug].profile.headers.set["X-Key"] = "{secret:k}"
+        screen.query_one(SignInTab).refresh_view()
+        await pilot.pause()
+        assert "every request it sends to 127.0.0.1" in text_of(app, "#about")

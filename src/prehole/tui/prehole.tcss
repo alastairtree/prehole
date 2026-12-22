@@ -91,3 +91,12 @@ CommandPalette CommandList > .option-list--option-highlighted { background: $rim
 RulesTab TextArea {
     scrollbar-size-horizontal: 0;
 }
+
+/* the NAME=value boxes among the settings: flat like the fields around them, three lines */
+SettingsTab TextArea, SettingsTab TextArea:focus {
+    width: 40; height: 3; border: none; padding: 0 1; background: $panel; scrollbar-size: 1 1;
+}
+SettingsTab TextArea:focus { background: $rim; }
+SettingsTab TextArea .text-area--cursor-line { background: $panel; }
+SettingsTab TextArea:focus .text-area--cursor-line { background: $rim; }
+SettingsTab.narrow TextArea { width: 1fr; }

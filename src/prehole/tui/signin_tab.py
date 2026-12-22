@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 from typing import TYPE_CHECKING, ClassVar, cast
+from urllib.parse import urlsplit
 
 from rich.text import Text
 from textual import work
@@ -19,6 +20,7 @@ from prehole import style
 from prehole.auth.base import AuthState, AuthStatus, SignInRequired
 from prehole.auth.discovery import AuthError
 from prehole.auth.oauth import logout
+from prehole.profile import Profile
 from prehole.secrets import Secrets
 from prehole.store import StoreError, placeholders
 from prehole.tui.base import every
@@ -43,12 +45,34 @@ def life_bar(left: float, width: int = 40) -> Text:
     return Text("━" * filled, style.AMBER).append("━" * (width - filled), style.RIM)
 
 
+def about(profile: Profile) -> Text:
+    """Whose credentials these are: the ones prehole uses towards the backend."""
+    host = clean(urlsplit(profile.url).netloc)
+    local = profile.local_auth.mode != "none"
+    theirs = ": they use the local credentials under 2 connect." if local else "."
+    if profile.oauth:
+        return Text(
+            f"Prehole adds this token to every request it sends to {host}, and renews it. "
+            f"Tools never see it{theirs}"
+        )
+    if profile.headers.set:
+        return Text(
+            f"Prehole adds these to every request it sends to {host}. Tools never see them{theirs}"
+        )
+    return Text(
+        f"Prehole adds nothing to requests to {host}. If it needs a key, set add headers "
+        "under 5 settings, e.g. Authorization: Bearer {secret:token}, then give the value here."
+    )
+
+
 class SignInTab(VerticalScroll, can_focus=True):
     """The token's life for OAuth; the secrets that fill the headers otherwise."""
 
     DEFAULT_CSS = f"""
     SignInTab {{ padding: 0 1; scrollbar-size-vertical: 1; }}
     SignInTab:focus {{ background-tint: 0%; }}
+    SignInTab #about {{ color: {style.MUTED}; height: auto; padding: 0 1; margin-bottom: 1; }}
+    Dig.short SignInTab #about {{ margin-bottom: 0; }}
     SignInTab .box {{
         border: round {style.RIM}; border-title-color: {style.MUTED};
         padding: 0 1; height: auto; margin-bottom: 1;
@@ -97,6 +121,7 @@ class SignInTab(VerticalScroll, can_focus=True):
         return sorted(name for kind, name in placeholders(proxy.profile) if kind == "secret")
 
     def compose(self) -> ComposeResult:
+        yield Static(id="about")
         card = Static(id="card", classes="box")
         yield card
         self._boxes = {name: self._box(name) for name in self._names()}
@@ -137,13 +162,14 @@ class SignInTab(VerticalScroll, can_focus=True):
         self._sync_boxes()
         card = self.query_one("#card", Static)
         profile = proxy.profile
+        self.query_one("#about", Static).update(about(profile))
         if profile.oauth is None:
             self.KEYS = self.OTHER_KEYS
-            card.border_title = " credentials "
+            card.border_title = " backend credentials "
             card.update(self._headers())
             return
         self.KEYS = self.OAUTH_KEYS
-        card.border_title = " sign-in "
+        card.border_title = " backend sign-in "
         self.status = proxy.authenticator.status()
         card.update(self._token(self.status, profile.oauth.issuer or profile.oauth.token_url))
 
@@ -184,9 +210,7 @@ class SignInTab(VerticalScroll, can_focus=True):
         needed = sorted(placeholders(proxy.profile))
         out = Text()
         if not proxy.profile.headers.set:
-            out.append("○ nothing to manage\n", style.MUTED)
-            out.append("Prehole adds no credential of its own to requests here.", style.MUTED)
-            return out
+            return out.append("○ nothing to manage", style.MUTED)
         for name, value in proxy.profile.headers.set.items():
             shown = clean(value) if "{" in value else "set in the profile"
             out.append(f"{clean(name)}: ", style.MUTED).append(shown + "\n", style.TEXT)

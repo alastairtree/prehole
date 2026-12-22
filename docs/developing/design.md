@@ -171,6 +171,10 @@ its bodies in the history are cut to 64 KB, and a proxy's history holds at most 
   so it always holds the most recent traffic. Files older than `keep_days` are deleted at start
   and at midnight.
 - A log that cannot be written never fails a request; it is reported once on the bus.
+- Clearing runs on the writer thread, after what is queued, under the same file locks as writing,
+  and deletes only the files `log_files()` names (a link, never what it points to). The
+  supervisor forgets the history and statistics in the same step; exchanges still running are
+  kept and logged afterwards.
 
 ## Security model
 
