@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 
 import pytest
-from textual.widgets import Input, TextArea
+from textual.widgets import Input, Static, TextArea
 
 from prehole.engine.events import Exchange
 from prehole.paths import Home
@@ -125,6 +125,21 @@ async def test_quitting_says_what_is_not_saved(store):
         assert signin.save_pending() == "a new value for k is not saved yet."
         await app.action_quit()
         await until(pilot, lambda: isinstance(app.screen, Confirm))
+
+
+async def test_an_error_outlives_the_word_that_the_last_value_was_saved(store):
+    slug = add(store)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await dug(app, pilot, slug, "settings")
+        settings = app.screen.query_one(SettingsTab)
+        days = field(app, "logging.keep_days")
+        days.query_one(Input).value = "5"
+        assert await settings.apply(days)
+        days.query_one(Input).value = "many"
+        assert not await settings.apply(days)
+        await pilot.pause(2.7)  # "saved" goes after 2.5
+        assert "not saved" in str(days.query_one(".help", Static).render())
 
 
 @pytest.mark.parametrize("frames", [0, 0.01, 0.05])
