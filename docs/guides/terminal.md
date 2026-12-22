@@ -108,6 +108,7 @@ Each group names its table in the file, and
 looks its best at 120×36.
 
 It uses true colour where the terminal is known to have it, Windows Terminal with WSL included, and 256 colours elsewhere.
+Inside tmux and screen it uses 256.
 If it guesses wrong, set `PREHOLE_COLORS` to `truecolor`, `256` or `16`.
 
 ## The exploration guide

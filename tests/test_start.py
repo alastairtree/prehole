@@ -77,7 +77,6 @@ def test_help_ends_with_the_docs(capsys):
         {"TERM": "xterm-256color", "TERM_PROGRAM": "vscode"},
         {"TERM": "xterm-256color", "VTE_VERSION": "7600"},
         {"TERM": "xterm-kitty", "SSH_TTY": "/dev/pts/1"},
-        {"TERM": "screen-256color", "TMUX": "x", "WT_SESSION": "x"},
     ],
 )
 def test_full_colour_where_it_is_known(environ):
@@ -94,6 +93,9 @@ def test_full_colour_where_it_is_known(environ):
         {"TERM": "xterm-256color", "WT_SESSION": "x", "NO_COLOR": "1"},
         {"TERM": "xterm-256color", "WT_SESSION": "x", "TERM_PROGRAM": "Apple_Terminal"},
         {"TERM": "screen", "WT_SESSION": "x"},
+        {"TERM": "screen-256color", "TMUX": "x", "WT_SESSION": "x"},
+        {"TERM": "tmux-256color", "TMUX": "x", "WSL_DISTRO_NAME": "Ubuntu"},
+        {"TERM": "xterm-256color", "STY": "x", "WT_SESSION": "x"},
         {"TERM": "linux", "WT_SESSION": "x"},
         {"TERM": "xterm-256color", "WT_SESSION": "x", "TEXTUAL_COLOR_SYSTEM": "256"},
     ],

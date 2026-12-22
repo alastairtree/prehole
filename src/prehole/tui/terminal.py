@@ -35,8 +35,12 @@ def truecolor(environ: MutableMapping[str, str]) -> bool:
     program = environ.get("TERM_PROGRAM", "")
     if environ.get("COLORTERM") or "NO_COLOR" in environ or program == "Apple_Terminal":
         return False
-    if term in ("dumb", "linux") or (term.startswith("screen") and not environ.get("TMUX")):
-        return False  # GNU screen garbles what it does not know
+    if term in ("dumb", "linux") or term.startswith("screen"):
+        return False
+    # Under tmux and GNU screen the rest tells of the terminal around them, or of one long gone.
+    # They round full colour to 256 themselves, and worse than prehole does.
+    if environ.get("TMUX") or environ.get("STY"):
+        return False
     if program in _PROGRAMS or any(environ.get(name) for name in _MARKERS):
         return True
     remote = environ.get("SSH_CONNECTION") or environ.get("SSH_TTY")
