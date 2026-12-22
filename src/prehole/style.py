@@ -6,6 +6,7 @@ from __future__ import annotations
 BG = "#0d0b14"
 PANEL = "#15121f"
 RIM = "#2a2438"
+BAR = "#1d192b"  # the header and the key bar
 TEXT = "#e8e3f0"
 MUTED = "#8b83a0"
 AMBER = "#ffb454"  # the accent

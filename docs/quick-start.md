@@ -6,10 +6,10 @@ Windows, with Python 3.11 to 3.15.
 ## 1. Install
 
 ```bash
-uv tool install git+https://github.com/alastairtree/prehole
+uv tool install prehole
 ```
 
-To try it without installing anything: `uvx --from git+https://github.com/alastairtree/prehole prehole`.
+To try it without installing anything: `uvx prehole`. To upgrade later: `uv tool upgrade prehole`.
 
 ## 2. Dig the first hole
 
@@ -33,7 +33,7 @@ your shell history.
 ## 3. Point a tool at it
 
 ```bash
-prehole exec github -- bash -c 'curl -su "$PREHOLE_USER:$PREHOLE_PASSWORD" "$PREHOLE_URL/user"'
+prehole exec github -- gh repo view cli/cli
 ```
 
 `exec` starts the proxy if it is not running, gives the command what it needs in its environment,
@@ -43,7 +43,10 @@ To set up a whole shell instead, leave `prehole` open and run this in another te
 
 ```bash
 eval "$(prehole env github)"
+gh api "$GITHUB_API_URL/user"
 ```
+
+No `gh`? Every proxy also sets plain `PREHOLE_` variables. The *connect* tab shows them with a `curl` command, for your shell.
 
 In PowerShell: `prehole env github | Out-String | Invoke-Expression`.
 
@@ -66,6 +69,8 @@ start picks up where you left off.
 
 ## Next
 
+- [Windows, WSL and containers](guides/wsl-and-containers.md): one prehole for all of them
+- [GitHub, OpenAI and Anthropic](guides/tools.md)
 - [Prefect behind single sign-on](guides/prefect.md)
 - [AI agents and other tools you half trust](guides/ai-agents.md)
 - [Every setting](reference/configuration.md)

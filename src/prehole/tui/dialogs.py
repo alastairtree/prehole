@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import contextlib
-import webbrowser
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Generic, TypeVar, cast
 
 from rich.text import Text
 from textual import events, on, work
 from textual.app import ComposeResult
+from textual.await_complete import AwaitComplete
 from textual.binding import Binding, BindingType
 from textual.color import Color
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -92,6 +93,7 @@ class Dialog(ModalScreen[Result], Generic[Result]):
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "dismiss_no", "close")]
     TITLE_TEXT = ""
     AUTO_FOCUS = ""  # each dialog says what has the focus
+    answered = False  # the app answers for a dialog that is taken away before it has
 
     def __init__(self) -> None:
         super().__init__()
@@ -111,8 +113,19 @@ class Dialog(ModalScreen[Result], Generic[Result]):
     def title_text(self) -> str:
         return self.TITLE_TEXT
 
+    def dismiss(self, result: Result | None = None) -> AwaitComplete:
+        self.answered = True
+        return super().dismiss(result)
+
     def contents(self) -> ComposeResult:
         yield from ()
+
+    def on_mount(self) -> None:
+        if not self.answered:  # else it was taken away while it was opening, and holds nothing
+            self.opened()
+
+    def opened(self) -> None:
+        """Give something the focus, and start whatever the dialog is for."""
 
 
 class Confirm(Dialog[bool]):
@@ -137,7 +150,7 @@ class Confirm(Dialog[bool]):
             yield Button("cancel", id="no", compact=True)
             yield Button(Text(clean(self.yes)), id="yes", compact=True)
 
-    def on_mount(self) -> None:
+    def opened(self) -> None:
         self.query_one("#no", Button).focus()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -185,7 +198,7 @@ class SignIn(Dialog[bool]):
     def __init__(self, slug: str, *, open_browser: Callable[[str], bool] | None = None) -> None:
         super().__init__()
         self.slug = slug
-        self._open_browser = open_browser or webbrowser.open
+        self._open_browser = open_browser
         self._flow: LoginFlow | None = None
         self._worker: Worker | None = None
         self.url = ""
@@ -214,7 +227,7 @@ class SignIn(Dialog[bool]):
             hints(("c", "copy the address"), ("tab", "paste"), ("esc", "cancel")), classes="hints"
         )
 
-    def on_mount(self) -> None:
+    def opened(self) -> None:
         for widget in ("#waiting", "#retry-row"):
             self.query_one(widget).display = False
         self._begin()
@@ -235,7 +248,11 @@ class SignIn(Dialog[bool]):
             if profile.oauth and profile.oauth.flow == "client_credentials":
                 await login(self.slug, store)
             else:
-                async with LoginFlow(self.slug, store, open_browser=self._open_browser) as flow:
+                from prehole.tui.app import browse
+
+                # shorter than the flow waits to hear whether it opened
+                opener = self._open_browser or partial(browse, wait=0.8)
+                async with LoginFlow(self.slug, store, open_browser=opener) as flow:
                     self._flow = flow
                     self._show_address(flow)
                     token = await flow.wait()
@@ -258,7 +275,10 @@ class SignIn(Dialog[bool]):
 
     def _show_address(self, flow: LoginFlow) -> None:
         self.url = flow.authorize_url
-        said = "your browser is open" if flow.browser_opened else "open this address in a browser"
+        said = "your browser is open"
+        if not flow.browser_opened:
+            self.app.copy_to_clipboard(self.url)
+            said = "no browser here, so the address is copied"
         self.query_one("#status", Static).update(
             Text.assemble(("◌ ", style.GOLD), f"waiting for you: {said}")
         )
@@ -332,7 +352,7 @@ class AskSecrets(Dialog[bool]):
         yield Static(id="problem")
         yield Static(hints(("enter", "save"), ("esc", "later")), classes="hints")
 
-    def on_mount(self) -> None:
+    def opened(self) -> None:
         self.query_one("#secret-0", Input).focus()
 
     async def on_input_submitted(self) -> None:
@@ -374,7 +394,7 @@ class ImportProfile(Dialog[str | None]):
         yield Static(id="summary", classes="gap")
         yield Static(hints(("enter", "import"), ("esc", "cancel")), classes="hints")
 
-    def on_mount(self) -> None:
+    def opened(self) -> None:
         self.query_one("#source", Input).focus()
 
     def _read(self, source: str) -> Profile:

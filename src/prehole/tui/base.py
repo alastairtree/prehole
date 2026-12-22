@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, ClassVar, cast
 
+from rich.cells import cell_len
 from rich.text import Text
-from textual import events
+from textual import events, on
 from textual.app import ComposeResult
 from textual.message_pump import MessagePump
 from textual.reactive import reactive
@@ -23,36 +24,96 @@ if TYPE_CHECKING:
     from prehole.tui.app import PreholeApp
 
 Keys = list[tuple[str, str]]  # [("enter", "dig in"), ...] as shown in the key bar
+ROOMY = 30  # rows
 
 
 class DepthBar(Widget):
-    """`◉ prehole   surface ▸ Prefect ▸ #1042            3 open · 1 shut   ▽ 2 deep`"""
+    """`◉ prehole   surface ▸ Prefect ▸ #1042       3 open · 1 shut   ▽ 2 levels deep`
+
+    The names are a way back up (there is nothing to name on the surface), and the level indicator
+    opens a picture of where you are.
+    """
 
     DEFAULT_CSS = "DepthBar { dock: top; height: 1; padding: 0 1; }"
 
     tick = reactive(0)
+    hovered: reactive[int | None] = reactive(None)  # which clickable thing is under the mouse
+
+    def __init__(self) -> None:
+        super().__init__()
+        # where each clickable thing was drawn, and the screen it leads to (None: where am I)
+        self.spots: list[tuple[range, Screen | None]] = []
 
     def render(self) -> Text:
         app = cast("PreholeApp", self.app)
-        crumbs = [s.crumb for s in app.screen_stack if isinstance(s, DepthScreen) and s.crumb]
-        depth = len(crumbs) - 1
-        left = Text.assemble(("◉ ", AMBER), ("prehole", f"bold {TEXT}"), "   ")
-        for i, crumb in enumerate(crumbs):
-            if i:
-                left.append(" ▸ ", RIM)
-            left.append(crumb, TEXT if i == len(crumbs) - 1 else MUTED)
+        levels = [s for s in app.screen_stack if isinstance(s, DepthScreen) and s.crumb]
+        depth = max(0, len(levels) - 1)
         proxies = app.supervisor.proxies.values()
         up = sum(p.state is ProxyState.RUNNING for p in proxies)
-        right = Text.assemble((f"{up} open", TEXT if up else MUTED))
+        counts = Text.assemble((f"{up} open", TEXT if up else MUTED))
         if len(proxies) > up:
-            right.append(f" · {len(proxies) - up} shut", MUTED)
-        right.append("   ▽ surface" if depth <= 0 else f"   ▽ {depth} deep", AMBER)
-        room = self.size.width - right.cell_len
+            counts.append(f" · {len(proxies) - up} shut", MUTED)
+        word = "surface level" if not depth else f"{depth} level{'s' * (depth > 1)} deep"
+        level = f"▽ {word}"
+
+        left = Text.assemble(("◉ ", AMBER), ("prehole", f"bold {TEXT}"))
+        # (first cell, after the last, first character, after the last, where it goes)
+        spots: list[tuple[int, int, int, int, Screen | None]] = []
+        if depth:
+            spots.append((0, left.cell_len, 0, len(left), levels[0]))
+            left.append("   ")
+            for i, screen in enumerate(levels):
+                if i:
+                    left.append(" ▸ ", MUTED)
+                start, char = left.cell_len, len(left)
+                left.append(screen.crumb, f"bold {TEXT}" if screen is levels[-1] else MUTED)
+                if screen is not levels[-1]:
+                    spots.append((start, left.cell_len, char, len(left), screen))
+
+        width = self.content_size.width
+        right = Text.assemble(counts, "   ", (level, AMBER))
+        if left.cell_len + 1 + right.cell_len > width:
+            right = Text(level, AMBER)  # the names matter more than the counts
+        room = width - right.cell_len
         if room < 12:
-            return left
-        left.truncate(room - 1, overflow="ellipsis")
+            right, room = Text(), width
+        left.truncate(max(0, room - 1), overflow="ellipsis")
+        spots = [spot for spot in spots if spot[1] <= left.cell_len]
         left.append(" " * (room - left.cell_len))
-        return left.append_text(right)
+        if right.plain:
+            start, char = room + right.cell_len - cell_len(level), len(left)
+            char += len(right) - len(level)
+            spots.append((start, width, char, char + len(level), None))
+        left.append_text(right)
+        self.spots = [(range(a, b), screen) for a, b, _, _, screen in spots]
+        if self.hovered is not None and self.hovered < len(spots):
+            _, _, first, last, _ = spots[self.hovered]
+            left.stylize(f"{TEXT} on {RIM}", first, last)
+        return left
+
+    def _spot_at(self, event: events.MouseEvent) -> int | None:
+        offset = event.get_content_offset(self)
+        if offset is None:
+            return None
+        return next((i for i, (span, _) in enumerate(self.spots) if offset.x in span), None)
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        self.hovered = self._spot_at(event)
+
+    def on_leave(self) -> None:
+        self.hovered = None
+
+    def on_click(self, event: events.Click) -> None:
+        spot = self._spot_at(event)
+        if spot is None:
+            return
+        app = cast("PreholeApp", self.app)
+        screen = self.spots[spot][1]
+        self.hovered = None
+        if screen is None:
+            app.action_where_am_i()
+        else:
+            app.climb_to(screen)
 
 
 class KeyBar(Widget):
@@ -138,6 +199,11 @@ class DepthScreen(Screen[None]):
     def on_mount(self) -> None:
         self.refresh_keys()
 
+    @on(events.Resize)
+    def _breathe(self) -> None:
+        # a line of air under the header, where there is one to spare
+        self.set_class(self.size.height >= ROOMY, "roomy")
+
     def on_screen_resume(self) -> None:
         self.refresh_keys()
         self.refresh_bar()
@@ -170,5 +236,10 @@ class DepthScreen(Screen[None]):
             bar.tick += 1
 
     def action_climb(self) -> None:
-        if len(self.app.screen_stack) > 2:  # the blank default screen, then the surface
+        stack = self.app.screen_stack
+        if len(stack) <= 2:  # the blank default screen, then the surface
+            return
+        if self.query("TabPane") or hasattr(self, "save_pending"):
+            self.prehole.climb_to(stack[-2])  # which asks first, if something would be lost
+        else:
             self.app.pop_screen()

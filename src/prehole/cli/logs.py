@@ -12,7 +12,19 @@ from typing import TYPE_CHECKING, Annotated
 import typer
 
 from prehole import __version__, style
-from prehole.cli.common import CliError, Json, Name, note, open_store, pick, print_json, table
+from prehole.cli.common import (
+    CliError,
+    Json,
+    Name,
+    UsageError,
+    Yes,
+    interactive,
+    note,
+    open_store,
+    pick,
+    print_json,
+    table,
+)
 from prehole.cli.printer import entry_line
 
 if TYPE_CHECKING:
@@ -62,6 +74,27 @@ async def _follow(entries: object, denied: bool) -> None:
             entry_line(entry)
 
 
+def _clear(home: Home, slug: str, yes: bool) -> None:
+    from prehole.logs import reader
+    from prehole.logs.writer import clear_logs
+
+    found = reader.summary(home, slug)
+    if not found.files:
+        note("No logs to clear.")
+        return
+    files = "1 file" if found.files == 1 else f"{found.files} files"
+    what = f"{files} ({style.human_bytes(found.bytes)}, back to {found.oldest})"
+    if not yes:
+        if not interactive():
+            raise UsageError("add -y to clear without being asked")
+        if not typer.confirm(f"Delete every log of {slug}: {what}?", default=False):
+            raise typer.Abort
+    cleared = clear_logs(home, slug)
+    if cleared.left:
+        raise CliError(f"could not delete {', '.join(cleared.left)}")
+    print(f"Cleared {cleared.removed} log {'file' if cleared.removed == 1 else 'files'} of {slug}.")
+
+
 def logs(
     name: Name = None,
     follow: Annotated[bool, typer.Option("--follow", "-f", help="Keep printing.")] = False,
@@ -71,6 +104,8 @@ def logs(
     output: Annotated[Path | None, typer.Option("--output", "-o", help="For --har.")] = None,
     denied: Annotated[bool, typer.Option("--denied", help="Only what was refused.")] = False,
     path: Annotated[bool, typer.Option("--path", help="Print the log folder.")] = False,
+    clear: Annotated[bool, typer.Option("--clear", help="Delete the logs. Asks first.")] = False,
+    yes: Yes = False,
 ) -> None:
     """Show the requests a proxy has seen."""
     from prehole.logs import reader
@@ -78,6 +113,13 @@ def logs(
     store = open_store()
     slug = pick(store, name)
     home = store.home
+    if clear:
+        if follow or day or number is not None or har or output or denied or path:
+            raise UsageError("--clear goes alone, or with --yes")
+        _clear(home, slug, yes)
+        return
+    if yes:
+        raise UsageError("--yes goes with --clear")
     if path:
         print(home.log_dir(slug))
         return

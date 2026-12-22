@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import gzip
 import json
 import os
@@ -13,10 +14,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from filelock import FileLock
 
 from prehole.engine.events import Body, Exchange, Verdict
-from prehole.logs import access, har, reader
-from prehole.logs.writer import TrafficLog
+from prehole.logs import access, har, reader, writer
+from prehole.logs.writer import Cleared, TrafficLog, clear_logs
 from prehole.paths import Home
 from prehole.profile import Logging
 
@@ -141,7 +143,7 @@ def test_har_file_stays_valid_and_recovers(tmp_path):
     assert len(path.read_bytes().splitlines()) == 5
     assert stat.S_IMODE(path.stat().st_mode) == 0o600 or os.name != "posix"
     whole = path.read_bytes()
-    for cut in (len(whole) - 3, len(whole) - 40, 20, len(har.HEAD) + 2):
+    for cut in (len(whole) - 3, len(whole) - 40, 20, len(har.head()) + 2):
         path.write_bytes(whole[:cut])
         har.append(path, har.entry(exchange("/after")))
         targets = [e["_target"] for e in json.loads(path.read_bytes())["log"]["entries"]]
@@ -321,7 +323,7 @@ _CHILD = """
 import asyncio, sys
 from pathlib import Path
 from prehole.engine.events import Exchange
-from prehole.logs.writer import TrafficLog
+from prehole.logs.writer import Cleared, TrafficLog, clear_logs
 from prehole.paths import Home
 from prehole.profile import Logging
 
@@ -427,3 +429,62 @@ async def test_bodies_replaced_after_record_are_still_written(tmp_path):
     assert entry["response"]["content"]["text"] == "kept"
     assert entry["request"]["postData"]["text"] == "sent"
     assert entry["response"]["headers"]
+
+
+def _filled(home: Home) -> Path:
+    folder = home.log_dir("p")
+    folder.mkdir(parents=True)
+    (folder / "2026-12-09.log").write_bytes(b"x" * 10)
+    (folder / "2026-12-22.har").write_bytes(b"y" * 5)
+    (folder / "notes.txt").write_text("mine")
+    return folder
+
+
+def test_clearing_takes_only_the_logs_prehole_names(tmp_path):
+    home = Home(tmp_path / "home")
+    folder = _filled(home)
+    outside = tmp_path / "keep.log"
+    outside.write_text("not prehole's")
+    linked = 0
+    with contextlib.suppress(OSError):  # Windows may not allow making a link
+        (folder / "2026-12-01.log").symlink_to(outside)
+        linked = 1
+    found = reader.summary(home, "p")
+    assert (found.files, found.oldest) == (2 + linked, date(2026, 12, 1 if linked else 9))
+    assert clear_logs(home, "p") == Cleared(2 + linked, [])
+    assert visible(folder) == ["notes.txt"] and outside.read_text() == "not prehole's"
+    assert clear_logs(home, "missing") == Cleared(0, [])
+    assert reader.summary(home, "p") == (0, 0, None)
+
+
+async def test_clearing_keeps_its_place_among_the_writes(tmp_path):
+    home = Home(tmp_path)
+    log = TrafficLog(home, "p", Logging(bodies=True), clock=lambda: NOON)
+    log.record(exchange("/before"))
+    done = log.clear()
+    log.record(exchange("/after"))
+    assert (await done).removed == 2
+    await log.close()
+    assert [e.target for e in reader.access_entries(home, "p")] == ["/after"]
+    assert [e["_target"] for e in reader.har_entries(home, "p")] == ["/after"]
+
+
+def test_clearing_takes_what_a_killed_prehole_left(tmp_path):
+    home = Home(tmp_path)
+    folder = home.log_dir("p")
+    folder.mkdir(parents=True)
+    old, new = folder / ".abc.tmp", folder / ".def.tmp"
+    old.write_text("a body")
+    new.write_text("being written now")
+    os.utime(old, (1, 1))
+    clear_logs(home, "p")
+    assert not old.exists() and new.exists()
+
+
+def test_clearing_waits_for_whoever_is_writing(tmp_path, monkeypatch):
+    home = Home(tmp_path)
+    folder = _filled(home)
+    monkeypatch.setattr(writer, "_LOCK_TIMEOUT", 0.01)
+    with FileLock(folder / ".2026-12-09.log.lock"):
+        assert clear_logs(home, "p") == Cleared(1, ["2026-12-09.log"])
+    assert clear_logs(home, "p") == Cleared(1, [])

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
+import ipaddress
 import re
 import signal
 import sys
@@ -14,6 +17,7 @@ from prehole import style
 from prehole.cli.common import (
     CliError,
     Name,
+    UsageError,
     complain,
     emit,
     local_url,
@@ -28,14 +32,17 @@ from prehole.cli.printer import exchange_json, exchange_line
 from prehole.shell import Shell, assignments, current
 
 if TYPE_CHECKING:
-    from prehole.engine.server import ProxyServer
+    from prehole.engine.server import ClientVars, ProxyServer
     from prehole.profile import Profile
     from prehole.store import Store
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_HOST_NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]{0,252})\Z")
 
 
-def client_env(store: Store, slug: str, profile: Profile, url: str) -> dict[str, str]:
+def client_env(
+    store: Store, slug: str, profile: Profile, url: str, host: str = "127.0.0.1"
+) -> ClientVars:
     """The variables for tools, for a proxy at `url` that is not one of ours."""
     from urllib.parse import urlsplit
 
@@ -44,11 +51,23 @@ def client_env(store: Store, slug: str, profile: Profile, url: str) -> dict[str,
 
     profile = profile.model_copy(deep=True)
     profile.listen.port = urlsplit(url).port or profile.listen.port
-    env = ProxyServer(slug, profile, store.secrets(slug), store.home, Bus()).client_env()
-    for key in env:
+    proxy = ProxyServer(slug, profile, store.secrets(slug), store.home, Bus())
+    env = proxy.client_vars(host)
+    for key in (*env.tool, *env.exec_only):
         if not _ENV_NAME.match(key):
             raise CliError(f"{slug} sets {key!r}, which is not a variable name")
     return env
+
+
+def _host(text: str) -> str:
+    """A host name or IP address as given to --host, without port or brackets."""
+    bare = text[1:-1] if text.startswith("[") and text.endswith("]") else text
+    with contextlib.suppress(ValueError):
+        if "%" not in bare:
+            return str(ipaddress.ip_address(bare))
+    if _HOST_NAME.match(text):
+        return text
+    raise UsageError("--host takes a host name or an IP address, without a port")
 
 
 def _banner(proxy: ProxyServer, err: bool) -> None:
@@ -139,17 +158,39 @@ def up(
 def env(
     name: Name = None,
     shell: Annotated[Shell | None, typer.Option("--shell", help="Default: the one in use.")] = None,
+    host: Annotated[
+        str,
+        typer.Option("--host", help="How the tool reaches this machine, from WSL or a container."),
+    ] = "127.0.0.1",
 ) -> None:
     """Print the variables that point tools at a proxy: eval "$(prehole env NAME)"."""
+    from prehole.engine.localauth import accepted_name
+
     store = open_store()
     slug = pick(store, name)
     profile = store.load(slug)
+    host = _host(host)
     live = running(store.home, slug)
     url = live[1] if live else local_url(profile)
     if not url:
         raise CliError(f"{slug} picks its port when it starts: run prehole up {slug} first")
-    for line in assignments(client_env(store, slug, profile, url), shell or current()):
+    kind = shell or current()
+    variables = client_env(store, slug, profile, url, host)
+    try:
+        lines = assignments(variables.shell, kind)
+    except ValueError as error:
+        raise CliError(str(error)) from None
+    # a shell in WSL reads a Windows prehole, and would keep a \r as part of every value
+    if kind is not Shell.powershell and isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(newline="\n")
+    for line in lines:
         print(line)
+    sys.stdout.flush()
+    named = f"[{host}]" if ":" in host else host.lower()
+    containers = profile.local_auth.mode != "none"
+    if not (profile.listen.external or accepted_name(named, containers=containers)):
+        note(
+            f"# {slug} only answers to that name when other machines may connect (listen.external)"
+        )
     if not live:
-        sys.stdout.flush()
         note(f"# {slug} is not running yet: prehole up {slug}")

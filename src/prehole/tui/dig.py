@@ -107,12 +107,12 @@ class Dig(DepthScreen):
     Dig ContentSwitcher { height: 1fr; }
     Dig TabPane { height: 1fr; padding: 1 0 0 0; }
     Dig.short TabPane { padding: 0; }
-    Dig.short TrafficTab #summary { margin: 0; }
+    Dig.short TrafficTab #top { margin: 0; }
     """
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("1", "tab('traffic')", "traffic"),
         Binding("2", "tab('connect')", "connect"),
-        Binding("3", "tab('signin')", "sign-in"),
+        Binding("3", "tab('signin')", "backend credentials"),
         Binding("4", "tab('rules')", "rules"),
         Binding("5", "tab('settings')", "settings"),
         Binding("escape", "climb", "climb up"),
@@ -138,7 +138,8 @@ class Dig(DepthScreen):
         yield Mouth(self.slug, motion=self.prehole.motion)
         proxy = self.proxy
         signs = proxy is None or proxy.profile.oauth is not None
-        labels = ("traffic", "connect", "sign-in" if signs else "credentials", "rules", "settings")
+        third = "backend sign-in" if signs else "backend credentials"
+        labels = ("traffic", "connect", third, "rules", "settings")
         panes = (TrafficTab, ConnectTab, SignInTab, RulesTab, SettingsTab)
         with TabbedContent(initial=self.first_tab):
             for number, (name, label, pane) in enumerate(zip(TABS, labels, panes, strict=True), 1):
@@ -148,7 +149,7 @@ class Dig(DepthScreen):
 
     def on_mount(self) -> None:
         if self.proxy is None:
-            self.call_after_refresh(self.action_climb)
+            self.call_after_refresh(self._fall_out)
             return
         self._show()
         every(self, 1, self._show)

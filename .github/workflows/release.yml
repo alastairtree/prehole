@@ -1,5 +1,5 @@
 # Merging a new `version` in pyproject.toml to main releases it: tag, GitHub release, docs site,
-# and PyPI once a trusted publisher is set up there (repository variable PUBLISH_TO_PYPI=true).
+# and PyPI, which trusts this workflow and the environment `pypi`.
 name: Release
 on:
   push: { branches: [main] }
@@ -11,6 +11,7 @@ permissions: { contents: read }
 
 jobs:
   version:
+    if: github.ref == 'refs/heads/main'  # a version on PyPI is for ever
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
@@ -30,8 +31,41 @@ jobs:
     if: needs.version.outputs.new == 'true'
     uses: ./.github/workflows/ci.yml
 
-  github:
+  # first, as a version can be published there only once: if it fails, nothing says it was released
+  pypi:
     needs: [version, ci]
+    runs-on: ubuntu-latest
+    permissions: { id-token: write }
+    environment: { name: pypi, url: "https://pypi.org/project/prehole/${{ needs.version.outputs.version }}/" }
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with: { name: dist, path: dist }
+      # A version whose release was cut short is there already. Anything else than that same build
+      # must stop here, or the tag and the notes would be for code that PyPI does not have.
+      - name: Compare with what PyPI has
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, sys, urllib.error, urllib.request
+          url = f"https://pypi.org/pypi/prehole/{os.environ['VERSION']}/json"
+          try:
+              with urllib.request.urlopen(url, timeout=30) as answer:
+                  there = {f["filename"]: f["digests"]["sha256"] for f in json.load(answer)["urls"]}
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+              there = {}
+          for path in sorted(pathlib.Path("dist").iterdir()):
+              ours = hashlib.sha256(path.read_bytes()).hexdigest()
+              if there.get(path.name, ours) != ours:
+                  sys.exit(f"PyPI has another {path.name}: raise the version in pyproject.toml")
+          PY
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
+        with: { skip-existing: true }
+
+  github:
+    needs: [version, pypi]
     runs-on: ubuntu-latest
     permissions: { contents: write }
     steps:
@@ -46,7 +80,7 @@ jobs:
           gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "v$VERSION" --notes-file notes.md
 
   docs:
-    needs: [version, ci]
+    needs: [version, pypi]
     runs-on: ubuntu-latest
     permissions: { contents: read, pages: write, id-token: write }
     environment: { name: github-pages, url: "${{ steps.deploy.outputs.page_url }}" }
@@ -59,14 +93,3 @@ jobs:
         with: { path: site }
       - id: deploy
         uses: actions/deploy-pages@v5.0.1
-
-  pypi:
-    needs: [version, ci]
-    if: vars.PUBLISH_TO_PYPI == 'true'
-    runs-on: ubuntu-latest
-    permissions: { id-token: write }
-    environment: pypi
-    steps:
-      - uses: actions/download-artifact@v8.0.2
-        with: { name: dist, path: dist }
-      - uses: pypa/gh-action-pypi-publish@v1.14.3

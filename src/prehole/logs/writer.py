@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, NamedTuple
 
 from filelock import BaseFileLock, FileLock
 
@@ -30,6 +30,56 @@ _Job = Callable[[], None]
 _IDLE_CHECK = 60.0  # how often a quiet writer looks for a new day
 _LOCK_TIMEOUT = 30.0
 _LOCK_NAME = re.compile(r"\.(\d{4}-\d{2}-\d{2})\.(?:log|har)\.lock")
+_STALE = 60  # seconds
+_BUSY_TRIES = 6  # Windows will not delete a file someone has open for a moment
+
+
+class Cleared(NamedTuple):
+    """What clearing did: how many files went, and the names of those that stayed."""
+
+    removed: int
+    left: list[str]
+
+
+def clear_logs(home: Home, slug: str) -> Cleared:
+    """Delete a profile's log files, keeping out other processes that are writing them."""
+    removed, left = 0, []
+    for _, path in list(log_files(home, slug)):
+        try:
+            with _file_lock(path):
+                _delete(path)
+        except FileNotFoundError:
+            continue
+        except OSError:  # a lock that is never released is one too
+            left.append(path.name)
+        else:
+            removed += 1
+    _sweep(home.log_dir(slug))
+    return Cleared(removed, sorted(left))
+
+
+def _sweep(folder: Path) -> None:
+    """Remove what a killed prehole left half written; a file still being written is newer."""
+    with contextlib.suppress(OSError):
+        for path in folder.glob(".*.tmp"):
+            if time.time() - path.stat().st_mtime > _STALE:
+                path.unlink(missing_ok=True)
+
+
+def _delete(path: Path) -> None:
+    """Remove the file, or the link itself when it is one."""
+    for attempt in range(1, _BUSY_TRIES):
+        try:
+            path.unlink()
+            return
+        except PermissionError:
+            time.sleep(0.05 * attempt)
+    path.unlink()
+
+
+def _file_lock(path: Path) -> BaseFileLock:
+    """Other processes may be writing the same file."""
+    return FileLock(path.with_name(f".{path.name}.lock"), timeout=_LOCK_TIMEOUT, mode=0o600)
 
 
 class TrafficLog:
@@ -86,6 +136,35 @@ class TrafficLog:
 
         self._queue.put(job)
 
+    def clear(self) -> asyncio.Future[Cleared]:
+        """Delete the log files, after what is already queued and before what comes next.
+
+        Queued at once, so a caller can empty what it holds in memory in the same step.
+        """
+        loop = self._loop = asyncio.get_running_loop()
+        done: asyncio.Future[Cleared] = loop.create_future()
+
+        def settle(result: Cleared | Exception) -> None:
+            if done.done():
+                return
+            if isinstance(result, Exception):
+                done.set_exception(result)
+            else:
+                done.set_result(result)
+
+        def job() -> None:
+            try:
+                result: Cleared | Exception = clear_logs(self._home, self._slug)
+            except Exception as error:
+                result = error
+            loop.call_soon_threadsafe(settle, result)
+
+        if self._closed:
+            job()
+        else:
+            self._queue.put(job)
+        return done
+
     async def flush(self) -> None:
         """Wait until everything recorded so far is on disk."""
         if self._closed:
@@ -141,6 +220,7 @@ class TrafficLog:
         for day, path in log_files(self._home, self._slug):
             if (today - day).days >= keep_days:
                 path.unlink(missing_ok=True)
+        _sweep(self._folder)
         for path in self._folder.glob(".*.lock"):
             match = _LOCK_NAME.fullmatch(path.name)
             if match and (today - date.fromisoformat(match[1])).days >= keep_days:
@@ -171,14 +251,10 @@ class TrafficLog:
         self._folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         return self._folder / f"{day.isoformat()}.{suffix}"
 
-    def _lock(self, path: Path) -> BaseFileLock:
-        """Other processes may be writing the same file."""
-        return FileLock(path.with_name(f".{path.name}.lock"), timeout=_LOCK_TIMEOUT, mode=0o600)
-
     def _write_access(self, exchange: Exchange, day: date, limit: int) -> None:
         path = self._path(day, "log")
         line = format_line(exchange).encode("utf-8", "backslashreplace") + b"\n"
-        with self._lock(path):
+        with _file_lock(path):
             size = _size(path)
             if size and size + len(line) > limit:
                 _trim(path, size, limit - len(line))
@@ -194,13 +270,13 @@ class TrafficLog:
         path = self._path(day, "har")
         value = har.entry(exchange)
         line = har.dumps(value)
-        if len(line) + len(har.HEAD) + len(har.TAIL) > limit:
+        if len(line) + len(har.head()) + len(har.TAIL) > limit:
             line = har.dumps(_without_bodies(value))
-        with self._lock(path):
+        with _file_lock(path):
             har.repair(path)
             size = _size(path)
             if size and size + len(line) + 2 > limit:
-                _trim(path, size, limit - len(line) - 2 - len(har.HEAD), head=har.HEAD + b"\n")
+                _trim(path, size, limit - len(line) - 2 - len(har.head()), head=har.head() + b"\n")
             har.append_line(path, line)
 
 

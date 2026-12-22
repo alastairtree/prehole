@@ -10,22 +10,26 @@ import tempfile
 import zlib
 from base64 import b64encode
 from collections.abc import Iterator
+from functools import cache
 from pathlib import Path
 from typing import IO, Any
 from urllib.parse import parse_qsl, urlsplit
 
-from prehole import __version__
 from prehole.engine.events import Body, Exchange, HeaderList
 from prehole.logs.access import local_time
 
-HEAD = (
-    b'{"log":{"version":"1.2","creator":'
-    + json.dumps({"name": "prehole", "version": __version__}).encode()
-    + b',"entries":['
-)
 TAIL = b"\n]}}\n"
 # a small compressed body can expand enormously
 _MAX_DECODED = 64 * 1024 * 1024
+
+
+@cache
+def head() -> bytes:
+    """How every file begins."""
+    from prehole import __version__  # here: finding it out is slow, and starting is not
+
+    creator = json.dumps({"name": "prehole", "version": __version__}).encode()
+    return b'{"log":{"version":"1.2","creator":' + creator + b',"entries":['
 
 
 def _header(headers: HeaderList, name: str) -> str:
@@ -220,7 +224,7 @@ def atomic_write(path: Path, write: Any) -> None:
 
 
 def _ends_well(file: IO[bytes], size: int) -> bool:
-    if size < len(HEAD) + len(TAIL):
+    if size < len(head()) + len(TAIL):
         return False
     file.seek(size - len(TAIL) - 1)
     end = file.read()
@@ -237,7 +241,7 @@ def repair(path: Path) -> None:
         return
 
     def rewrite(out: IO[bytes]) -> None:
-        out.write(HEAD)
+        out.write(head())
         separator = b"\n"
         with path.open("rb") as source:
             for line in source:
@@ -265,7 +269,7 @@ def append_line(path: Path, line: bytes) -> None:
     size = os.fstat(handle).st_size
     try:
         if not size:
-            _write_all(handle, HEAD + b"\n" + line + TAIL)
+            _write_all(handle, head() + b"\n" + line + TAIL)
             return
         end = size - len(TAIL)
         os.lseek(handle, end - 1, os.SEEK_SET)

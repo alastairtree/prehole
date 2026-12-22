@@ -17,6 +17,7 @@ from textual.widgets import Input, Static, TextArea
 from prehole import style
 from prehole.engine.policy import METHODS, BadPath, PolicyEngine, Rule
 from prehole.profile import Policy, Profile
+from prehole.recipes import RECIPES, missing_reads
 from prehole.store import StoreError
 from prehole.tui.toggle import Toggle
 from prehole.tui.traffic import clean
@@ -36,11 +37,11 @@ def rules_in(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
-def problem_in(rules: list[str]) -> str:
+def problem_in(rules: list[str], *, graphql: bool = False) -> str:
     """Why these rules cannot be used, or nothing."""
     for rule in rules:
         try:
-            Rule.parse(rule)
+            Rule.parse(rule, graphql=graphql)
         except ValueError as error:
             return str(error)
     return ""
@@ -63,6 +64,9 @@ def verdict(policy: Policy, line: str) -> Text:
     except BadPath as error:
         return Text(f"✕ refused: {error}", style.ROSE)
     what = Text(f"{method} {clean(path)}", style.TEXT)
+    if decision.graphql and "?" not in rest[0]:
+        head = Text.assemble(("? depends   ", f"bold {style.GOLD}"), what)
+        return head.append("   only if it is a GraphQL query", style.MUTED)
     if decision.allowed:
         out = Text.assemble(("✓ goes through   ", f"bold {style.TEAL}"), what)
         if decision.rule:
@@ -103,10 +107,12 @@ class RulesTab(Vertical):
     }}
     RulesTab #try:focus {{ border: round {style.AMBER}; }}
     RulesTab #verdict {{ height: 1; padding: 0 1; margin-bottom: 1; }}
+    RulesTab #missing {{ height: auto; padding: 0 1; margin-bottom: 1; }}
     """
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+s", "save", "save the rules"),
         Binding("t", "try_it", "try a request"),
+        Binding("plus", "add_missing", "add what the recipe lets by"),
     ]
     KEYS: ClassVar[Keys] = [
         ("space", "read-only"),
@@ -151,6 +157,7 @@ class RulesTab(Vertical):
         line.__dict__["KEYS"] = self.TRY_KEYS
         yield line
         yield Static(id="verdict")
+        yield Static(id="missing")
 
     def on_mount(self) -> None:
         self.refresh_view()
@@ -174,7 +181,44 @@ class RulesTab(Vertical):
             self._saved[name] = saved
             self._mark(name)
         self._describe(policy.read_only)
+        self._offer(proxy.profile)
         self._try()
+
+    def _offer(self, profile: Profile) -> None:
+        """Rules are never loosened by an upgrade, so say what a new version of the recipe has."""
+        line, missing = self.query_one("#missing", Static), missing_reads(profile)
+        line.display = profile.policy.read_only and bool(missing)
+        if line.display:
+            title, rules = RECIPES[profile.recipe].title, ", ".join(missing)
+            line.update(
+                Text.assemble(
+                    ("+", f"bold {style.AMBER}"),
+                    (f" also lets by what the {title} recipe does now: ", style.MUTED),
+                    (rules, style.TEXT),
+                )
+            )
+
+    async def action_add_missing(self) -> None:
+        proxy = self.prehole.supervisor.proxies.get(self.slug)
+        if proxy is None or not self.query_one("#missing").display:
+            return
+
+        def change(profile: Profile) -> Profile | None:
+            if not (missing := missing_reads(profile)):
+                return None
+            policy = profile.policy
+            policy.read_only_allow = [*policy.read_only_allow, *missing]
+            return profile
+
+        await self.save()
+        try:
+            self.prehole.store.update(self.slug, change)
+        except (StoreError, ValidationError, OSError) as error:
+            self.notify(clean(str(error)), markup=False, severity="error")
+            return
+        await self.prehole.supervisor.refresh()
+        self.refresh_view()
+        self.notify("rules saved", timeout=2)
 
     def _dirty(self, name: str) -> bool:
         return rules_in(self.query_one(f"#{name}", TextArea).text) != self._loaded.get(name)
@@ -189,7 +233,11 @@ class RulesTab(Vertical):
         """Say under a box what is wrong with it, or else its hint."""
         box = self.query_one(f"#{name}", TextArea)
         hint = next(hint for key, _, hint in LISTS if key == name)
-        problem = problem_in(rules_in(box.text)) if box.has_class("-bad") else ""
+        problem = (
+            problem_in(rules_in(box.text), graphql=name == "read_only_allow")
+            if box.has_class("-bad")
+            else ""
+        )
         note = clean(problem) if problem else hint
         colour = style.ROSE if problem else style.MUTED
         if not problem and self._conflict(name):
@@ -213,7 +261,9 @@ class RulesTab(Vertical):
         lists = {}
         for name, _, _ in LISTS:
             lines = rules_in(self.query_one(f"#{name}", TextArea).text)
-            lists[name] = [line for line in lines if not problem_in([line])]
+            lists[name] = [
+                line for line in lines if not problem_in([line], graphql=name == "read_only_allow")
+            ]
         return Policy(read_only=self.query_one(Toggle).value, **lists)
 
     def _try(self) -> None:
@@ -226,8 +276,9 @@ class RulesTab(Vertical):
         for name, _, _ in LISTS:
             box = self.query_one(f"#{name}", TextArea)
             rules = rules_in(box.text)
-            box.set_class(bool(problem_in(rules)), "-bad")
-            if self._dirty(name) and not problem_in(rules):
+            problem = problem_in(rules, graphql=name == "read_only_allow")
+            box.set_class(bool(problem), "-bad")
+            if self._dirty(name) and not problem:
                 changes[name] = rules
         wrote, held = False, False
 
@@ -270,7 +321,10 @@ class RulesTab(Vertical):
                 continue
             if self._conflict(name):
                 why = "was changed elsewhere"
-            elif problem_in(rules_in(self.query_one(f"#{name}", TextArea).text)):
+            elif problem_in(
+                rules_in(self.query_one(f"#{name}", TextArea).text),
+                graphql=name == "read_only_allow",
+            ):
                 why = "has a rule that cannot be read"
             else:
                 why = "could not be written"

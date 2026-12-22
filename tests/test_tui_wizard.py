@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import datetime
 import ssl
-import webbrowser
 from contextlib import asynccontextmanager
 
 import pytest
@@ -29,7 +28,7 @@ from prehole.tui.wizard import Choice, Wizard, full_url, looks_like_url
 @pytest.fixture
 def store(home, monkeypatch):
     monkeypatch.setenv("PREHOLE_MOTION", "0")
-    monkeypatch.setattr(webbrowser, "open", lambda url: True)
+    monkeypatch.setattr("prehole.tui.app.browse", lambda url, wait=0: True)
     return Store(home)
 
 

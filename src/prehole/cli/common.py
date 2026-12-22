@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Annotated, Any, NoReturn, cast
 import typer
 from typer.core import TyperGroup
 
+from prehole.cli import interactive as interactive
+
 if TYPE_CHECKING:
     from rich.text import Text
 
@@ -64,7 +66,7 @@ def note(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-def _expected() -> tuple[type[BaseException], ...]:
+def expected() -> tuple[type[BaseException], ...]:
     from prehole.auth.base import SignInRequired
     from prehole.auth.discovery import AuthError
     from prehole.store import StoreError
@@ -96,15 +98,11 @@ class Group(TyperGroup):
         except BrokenPipeError:
             sys.exit(1)
         except Exception as error:
-            if not isinstance(error, _expected()):
+            if not isinstance(error, expected()):
                 raise
             complain(error)
             sys.exit(1)
         sys.exit(code if isinstance(code, int) else 0)
-
-
-def interactive() -> bool:
-    return sys.stdin.isatty() and sys.stdout.isatty()
 
 
 def open_store() -> Store:

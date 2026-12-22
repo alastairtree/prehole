@@ -7,7 +7,7 @@ from typing import Annotated
 
 import typer
 
-from prehole import __version__
+from prehole import DOCS_URL, __version__
 from prehole.cli import add, auth, config, execute, inspect, logs, profiles, rules, serve
 from prehole.cli.common import Group, interactive, note
 
@@ -16,6 +16,7 @@ app = typer.Typer(
     help="Local API proxies that handle the hard auth, show every call and keep tools on a leash.",
     rich_markup_mode=None,
     pretty_exceptions_enable=False,
+    epilog=f"Docs: {DOCS_URL}",
     context_settings={"help_option_names": ["-h", "--help"]},
 )
 

@@ -26,10 +26,10 @@ from prehole.tui.card import BrokenCard, ProxyCard
 from prehole.tui.commands import commands, here
 from prehole.tui.dialogs import Confirm, Info
 from prehole.tui.dig import Dig
+from prehole.tui.exploration import FINDS, ExplorationGuide, find, found
 from prehole.tui.guide import Guide
 from prehole.tui.hole import Hole
 from prehole.tui.lane import Lane
-from prehole.tui.notes import NOTES, FieldNotes, find, found
 from prehole.tui.settings import Field
 from prehole.tui.surface import TIPS, Surface
 from prehole.tui.traffic import TrafficList
@@ -224,8 +224,14 @@ async def test_duplicate_and_remove_with_a_question(store, backend):
         assert store.slugs() == ["alpha", "alpha-copy"]
 
         await pilot.press("delete")
-        await until(pilot, lambda: type(app.screen).__name__ == "Confirm" and app.focused)
-        await pilot.click("#yes")
+        await until(
+            pilot,
+            lambda: (
+                isinstance(app.screen, Confirm)
+                and any(button.region.size for button in app.screen.query("#yes"))
+            ),
+        )
+        assert await pilot.click("#yes")
         await until(pilot, lambda: store.slugs() == ["alpha"])
         await until(pilot, lambda: len(screen.query(ProxyCard)) == 1)
         await until(pilot, lambda: getattr(screen.focused, "slug", "") == "alpha")
@@ -265,8 +271,14 @@ async def test_a_broken_file_is_shown_and_can_be_removed(store):
         await until(pilot, lambda: bool(app.screen.query(BrokenCard)))
         app.screen.query_one(BrokenCard).focus()
         await pilot.press("delete")
-        await until(pilot, lambda: type(app.screen).__name__ == "Confirm" and app.focused)
-        await pilot.click("#yes")
+        await until(
+            pilot,
+            lambda: (
+                isinstance(app.screen, Confirm)
+                and any(button.region.size for button in app.screen.query("#yes"))
+            ),
+        )
+        assert await pilot.click("#yes")
         await until(pilot, lambda: not store.slugs())
         await until(pilot, lambda: surface_of(app).query_one("#first").display)
 
@@ -393,7 +405,7 @@ async def test_guide_notes_and_motion(store, backend):
         await pilot.press("m")
         assert app.motion is False
         await pilot.press("F")
-        await until(pilot, lambda: isinstance(app.screen, FieldNotes))
+        await until(pilot, lambda: isinstance(app.screen, ExplorationGuide))
         assert found(store.home) == {"motion"}
         await pilot.press("escape")
         await until(pilot, lambda: isinstance(app.screen, Surface))
@@ -424,7 +436,7 @@ def test_a_note_is_found_once(tmp_path):
     assert note.name == "spare map"
     assert find(home, "share") is None
     assert find(home, "no such thing") is None
-    assert len(NOTES) == 12
+    assert len(FINDS) == 12
     (home.root / "finds.json").write_text("{nonsense")
     assert found(home) == set()
 

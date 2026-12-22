@@ -33,7 +33,7 @@ prehole login prefect
 Run any Prefect command through it:
 
 ```bash
-prehole exec prefect -- prefect work-pool ls
+prehole exec prefect -- prefect flow-run ls
 ```
 
 Or start prehole in one terminal (`prehole`), and point your shell at it in another:

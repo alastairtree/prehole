@@ -16,7 +16,7 @@ from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.cache import LRUCache
-from textual.containers import Vertical
+from textual.containers import Horizontal, Vertical
 from textual.geometry import Size
 from textual.message import Message
 from textual.reactive import reactive
@@ -425,6 +425,21 @@ class Heading(Widget):
         return Columns(max(0, self.size.width - 1), self.note).heading()
 
 
+def clear_warning(name: str, found: reader.Summary) -> str:
+    """Exactly what clearing is about to take away."""
+    if not found.files or found.oldest is None:
+        return f"{name} has no log files. This empties the list and starts the counters again."
+    oldest = f"{found.oldest.day} {found.oldest:%B}"
+    if found.oldest.year != date.today().year:
+        oldest += f" {found.oldest.year}"
+    files = "1 file" if found.files == 1 else f"{found.files} files"
+    return (
+        f"Deletes every log and full capture of {name}, {files}, "
+        f"{style.human_bytes(found.bytes)}, back to {oldest}. The counters start again.\n"
+        "This cannot be undone."
+    )
+
+
 class Days(ModalScreen[date | str | None]):
     """Pick a day from the logs."""
 
@@ -461,12 +476,30 @@ class Days(ModalScreen[date | str | None]):
         self.dismiss("live" if value == "live" else date.fromisoformat(value))
 
 
+class ClearLink(Static):
+    """`clear X` beside the summary: what the key does, where the eye and the mouse find it."""
+
+    DEFAULT_CSS = f"""
+    ClearLink {{ width: auto; height: 1; padding: 0 1; color: {style.MUTED}; }}
+    ClearLink:hover {{ background: {style.RIM}; color: {style.TEXT}; }}
+    """
+
+    def __init__(self) -> None:
+        super().__init__(Text.assemble(("clear", "underline"), " X"))
+
+    def on_click(self) -> None:
+        self.query_ancestor(TrafficTab).action_clear()
+
+
 class TrafficTab(Vertical):
     """The summary line, the filter and the list of one proxy's traffic."""
 
     DEFAULT_CSS = """
     TrafficTab { height: 1fr; }
-    TrafficTab #summary { height: 1; padding: 0 1; margin-bottom: 1; }
+    TrafficTab #top { height: 1; margin-bottom: 1; }
+    TrafficTab #summary {
+        width: 1fr; height: 1; padding: 0 1; text-wrap: nowrap; text-overflow: ellipsis;
+    }
     TrafficTab Input { display: none; margin: 0 1 1 1; }
     TrafficTab.filtering Input { display: block; }
     """
@@ -474,6 +507,7 @@ class TrafficTab(Vertical):
         Binding("slash", "filter", "filter"),
         Binding("h", "history", "another day"),
         Binding("f", "follow", "follow the newest"),
+        Binding("X", "clear", "clear the logs"),
         Binding("escape", "back", "back", show=False),
     ]
     LIVE_KEYS: ClassVar[Keys] = [
@@ -509,7 +543,9 @@ class TrafficTab(Vertical):
         return self.query_one(TrafficList)
 
     def compose(self) -> ComposeResult:
-        yield Static(id="summary")
+        with Horizontal(id="top"):
+            yield Static(id="summary")
+            yield ClearLink()
         box = flat(Input(placeholder="filter:  post 5xx refused slow ws /path", id="filter"))
         box.__dict__["KEYS"] = self.FILTER_KEYS
         yield box
@@ -592,6 +628,7 @@ class TrafficTab(Vertical):
     def summarise(self) -> None:
         line = Text(no_wrap=True, overflow="ellipsis")
         table = self.table
+        gap = "   " if self.size.width >= 100 else "  "  # `clear` needs its room at 80
         proxy = self.prehole.supervisor.proxies.get(self.slug)
         if self.day is not None:
             line.append(f"{self.day:%a %d %b}".lower(), f"bold {style.AMBER}")
@@ -601,18 +638,18 @@ class TrafficTab(Vertical):
         elif proxy is not None:
             stats = proxy.stats
             for method, count in stats.by_method.most_common(4):
-                line.append(method, style.method_style(method)).append(f" {count}   ", style.TEXT)
+                line.append(method, style.method_style(method)).append(f" {count}{gap}", style.TEXT)
             if stats.denied:
-                line.append(f"⊘ {stats.denied} refused   ", style.ROSE)
+                line.append(f"⊘ {stats.denied} refused{gap}", style.ROSE)
             if line:
                 line.append("│  ", style.RIM)
             for name in sorted(stats.by_class):
                 colour = style.status_style(int(name[0]) * 100)
-                line.append(name, colour).append(f" {stats.by_class[name]}   ", style.TEXT)
+                line.append(name, colour).append(f" {stats.by_class[name]}{gap}", style.TEXT)
             latency = stats.latency
             if latency.p50 is not None:
                 line.append("│  p50 ", style.MUTED).append(style.human_ms(latency.p50))
-                line.append("   p95 ", style.MUTED).append(style.human_ms(latency.p95))
+                line.append(f"{gap}p95 ", style.MUTED).append(style.human_ms(latency.p95))
         if table.words:
             found = Text.assemble(
                 (f"{len(table.shown)} of {len(table.items)}", style.AMBER),
@@ -661,6 +698,50 @@ class TrafficTab(Vertical):
 
     def action_follow(self) -> None:
         self.table.follow_again()
+
+    def action_clear(self) -> None:
+        from prehole.tui.dialogs import Confirm
+
+        proxy = self.prehole.supervisor.proxies.get(self.slug)
+        if proxy is None:
+            return
+        try:
+            found = reader.summary(self.prehole.store.home, self.slug)
+        except OSError:
+            self.notify("the logs cannot be read", severity="warning")
+            return
+        if not (found.files or proxy.history or proxy.stats.total):
+            self.notify("nothing to clear", timeout=2)
+            return
+
+        async def answer(yes: bool | None) -> None:
+            if yes:
+                self.run_worker(self.clear_logs(), group="clear")
+
+        detail = clear_warning(clean(proxy.profile.name), found)
+        self.app.push_screen(Confirm("clear the logs", detail, "clear"), answer)
+
+    async def clear_logs(self) -> None:
+        try:
+            cleared = await self.prehole.supervisor.clear_logs(self.slug)
+        except KeyError:
+            return  # removed while the question was up
+        except OSError as error:
+            why = error.strerror or type(error).__name__
+            self.notify(f"the logs were not cleared: {why}", markup=False, severity="error")
+            cleared = None
+        # news still waiting from before would bring old rows back
+        self.prehole.catch_up()
+        if self.query(TrafficList):
+            self.go_live()
+            cast("DepthScreen", self.screen).refresh_keys()
+        if cleared is None:
+            return
+        if cleared.left:
+            stayed = clean(", ".join(cleared.left))
+            self.notify(f"could not delete {stayed}", markup=False, severity="warning", timeout=8)
+        else:
+            self.notify("logs cleared", timeout=2)
 
     def back(self) -> bool:
         """Undo one thing: the filter, then the history view. False if there was nothing to."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import sys
@@ -14,7 +15,10 @@ from typer.testing import CliRunner
 
 from prehole.cli import common
 from prehole.cli.app import app
+from prehole.cli.serve import env
+from prehole.engine.listen import write_run_file
 from prehole.paths import Home
+from prehole.shell import Shell
 from prehole.store import Store
 
 runner = CliRunner()
@@ -340,3 +344,85 @@ def test_colour_only_on_a_terminal(home, monkeypatch):
 
 def test_names_are_made_safe_to_print():
     assert common.printable("a\x1b[2Jb") == "a�[2Jb"
+
+
+def test_logs_clear(home):
+    add("l")
+    assert "No logs to clear" in run("logs", "l", "--clear").stderr
+    folder = home.log_dir("l")
+    folder.mkdir(parents=True)
+    (folder / "2026-12-22.log").write_text("x\n")
+    assert "add -y" in run("logs", "l", "--clear", code=2).stderr
+    assert "goes alone" in run("logs", "l", "--clear", "--har", code=2).stderr
+    assert "goes with --clear" in run("logs", "l", "--yes", code=2).stderr
+    write_run_file(home, "l", "http://127.0.0.1:9")  # as when another prehole runs it
+    assert "Cleared 1 log file of l." in run("logs", "l", "--clear", "--yes").output
+    assert not (folder / "2026-12-22.log").exists()
+
+
+def env_output(monkeypatch, *args: str) -> bytes:
+    """What `prehole env` writes, to a stdout that ends lines as Windows does."""
+    written = io.BytesIO()
+    stream = io.TextIOWrapper(written, encoding="utf-8", newline="\r\n")
+    monkeypatch.setattr(sys, "stdout", stream)
+    try:
+        env(*args)
+        stream.flush()
+    finally:
+        monkeypatch.undo()
+    return written.getvalue()
+
+
+@pytest.mark.parametrize("kind", [Shell.bash, Shell.zsh, Shell.fish, Shell.dotenv, Shell.docker])
+def test_env_ends_lines_as_the_other_shell_wants(home, monkeypatch, kind):
+    add("api", "--port", "7799")  # a shell in WSL reads the Windows prehole
+    out = env_output(monkeypatch, "api", kind)
+    assert out.count(b"\n") == 3 and b"\r" not in out
+
+
+def test_env_for_powershell_keeps_the_machines_line_ends(home, monkeypatch):
+    add("api", "--port", "7799")
+    assert b"\r\n" in env_output(monkeypatch, "api", Shell.powershell)
+
+
+def test_env_for_docker_and_another_host(home):
+    add("api", "--port", "7799")
+    secrets = Store(home).secrets("api")
+    out = run("env", "api", "--shell", "docker").stdout
+    assert f"PREHOLE_PASSWORD={secrets.local_password}\n" in out and '"' not in out
+    there = run("env", "api", "--shell", "bash", "--host", "host.docker.internal")
+    assert "export PREHOLE_URL=http://host.docker.internal:7799\n" in there.stdout
+    assert "listen.external" not in there.stderr
+    assert "listen.external" in run("env", "--host", "172.20.0.1", "--shell", "bash").stderr
+    six = run("env", "--host", "::1", "--shell", "docker").stdout
+    assert "PREHOLE_URL=http://[::1]:7799" in six
+
+
+@pytest.mark.parametrize(
+    "host", ["", "a b", "h:80", "[::1]:80", "h/p", "http://h", "a\nb", "-x", "fe80::1%eth0", "é"]
+)
+def test_env_refuses_what_is_not_a_host(home, host):
+    add("api", "--port", "7799")
+    result = run("env", "--host", host, code=2)
+    assert not result.stdout and "--host takes" in result.stderr
+
+
+def test_env_for_docker_refuses_a_line_break_without_saying_it(home):
+    add("api", "--port", "7799")
+    store = Store(home)
+    profile = store.load("api")
+    profile.client.env = {"MY_URL": "{url}\nsecret-part"}
+    store.save("api", profile)
+    result = run("env", "--shell", "docker", code=1)
+    assert "MY_URL holds a line break" in result.stderr and "secret-part" not in result.stderr
+    assert not result.stdout
+
+
+def test_a_graphql_request_depends_on_its_body(home):
+    add("gh", "--recipe", "github", "--read-only")
+    out = run("test", "POST", "/graphql", code=1).output
+    assert "depends" in out and "only if it is a GraphQL query" in out
+    url = run("test", "POST", "/graphql?query=x", code=1).output
+    assert "denied" in url and "in the body" in url
+    assert "GRAPHQL /graphql" in run("rules").output
+    assert "only in read_only_allow" in run("deny", "GRAPHQL /graphql", code=1).stderr

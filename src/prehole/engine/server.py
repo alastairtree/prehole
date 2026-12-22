@@ -8,6 +8,7 @@ import logging
 import re
 import time
 from collections import deque
+from dataclasses import dataclass
 from enum import StrEnum
 
 import aiohttp
@@ -17,16 +18,26 @@ from ..auth.base import Authenticator, NoAuth
 from ..net import new_session
 from ..paths import Home
 from ..profile import Profile
+from ..recipes import client_templates
 from ..secrets import Secrets
 from ..tls import TlsError, local_context
 from . import replies
-from .body import expects_continue
+from .body import RequestBody, expects_continue
 from .events import Body, Bus, Event, EventKind, Exchange, Verdict
 from .exchange import Config, Retention, Tracked
 from .forward import Forwarder
+from .graphql import json_only, only_reads
 from .headers import capture, mask_target, worth_masking
 from .listen import open_sockets, other_owner, remove_run_file, write_run_file
-from .localauth import CHALLENGE, check_headers, cross_site, has_credential, loopback_host_ok
+from .localauth import (
+    CHALLENGE,
+    check_headers,
+    cross_site,
+    cross_site_basic,
+    has_credential,
+    loopback_host_ok,
+    names_this_proxy,
+)
 from .policy import BadPath, PolicyEngine
 from .stats import Stats
 from .websocket import WebsocketRelay, is_websocket, refuse_redirects
@@ -43,10 +54,40 @@ _quiet.addHandler(logging.NullHandler())
 _quiet.propagate = False
 
 
+def _path_of(target: str) -> str:
+    """Path and query of a request target, which may be a whole URL."""
+    if absolute := _ABSOLUTE_FORM.match(target):
+        target = target[absolute.end() :]
+        return target if target.startswith("/") else "/" + target
+    return target
+
+
 class ProxyState(StrEnum):
     STOPPED = "stopped"
     RUNNING = "running"
     ERROR = "error"
+
+
+@dataclass(frozen=True)
+class ClientVars:
+    """The variables that point tools at a proxy, kept apart by where they come from."""
+
+    tool: dict[str, str]  # the recipe's, with the profile's own over them
+    general: dict[str, str]  # PREHOLE_*, the same for every proxy
+    exec_only: dict[str, str]  # for `prehole exec` alone
+
+    @property
+    def shell(self) -> dict[str, str]:
+        """What is set in a person's own shell."""
+        return {**self.tool, **self.general}
+
+
+def _unsent(transport: asyncio.WriteTransport) -> int:
+    """How many bytes the client has not taken yet."""
+    try:
+        return transport.get_write_buffer_size()
+    except AttributeError:  # what asyncio raises for a TLS connection that is already closed
+        return 0
 
 
 def _record(tracked: Tracked, response: web.Response) -> None:
@@ -105,30 +146,40 @@ class ProxyServer:
     def url(self) -> str:
         return f"{self.scheme}://127.0.0.1:{self.port}"
 
-    def client_env(self) -> dict[str, str]:
-        """The variables that point a tool at this proxy."""
+    def client_vars(self, host: str = "127.0.0.1") -> ClientVars:
+        """The variables for a tool that reaches this proxy at `host`."""
         secrets = self.secrets
+        url = f"{self.scheme}://{f'[{host}]' if ':' in host else host}:{self.port}"
         values = {
-            "url": self.url,
-            "host": "127.0.0.1",
+            "url": url,
+            "host": host,
             "port": str(self.port),
             "user": secrets.local_user,
             "password": secrets.local_password,
             "key": secrets.local_key,
         }
         placeholder = re.compile(r"\{(" + "|".join(values) + r")\}")
-        env = {
-            name: placeholder.sub(lambda match: values[match[1]], value)
-            for name, value in self.profile.client.env.items()
-        }
-        env["PREHOLE_URL"] = self.url
+
+        def filled(templates: dict[str, str]) -> dict[str, str]:
+            return {
+                name: placeholder.sub(lambda match: values[match[1]], value)
+                for name, value in templates.items()
+            }
+
+        env, exec_env = client_templates(self.profile)
+        general = {"PREHOLE_URL": url}
         mode = self.profile.local_auth.mode
         if mode == "basic":
-            env["PREHOLE_USER"] = secrets.local_user
-            env["PREHOLE_PASSWORD"] = secrets.local_password
+            general["PREHOLE_USER"] = secrets.local_user
+            general["PREHOLE_PASSWORD"] = secrets.local_password
         elif mode == "header":
-            env["PREHOLE_KEY"] = secrets.local_key
-        return env
+            general["PREHOLE_KEY"] = secrets.local_key
+        tool = {name: value for name, value in filled(env).items() if name not in general}
+        return ClientVars(tool, general, filled(exec_env))
+
+    def client_env(self) -> dict[str, str]:
+        """The variables that point a tool at this proxy."""
+        return self.client_vars().shell
 
     def _announce(self, message: str) -> None:
         self.bus.publish(Event(EventKind.PROXY, self.slug, message=message))
@@ -217,8 +268,9 @@ class ProxyServer:
                 await asyncio.wait(running, timeout=_STOP_GRACE * 3)
         for connection in self._web.connections:
             transport = connection.transport
+            stuck = transport is not None and _unsent(transport)
             connection.force_close()
-            if transport is not None and transport.get_write_buffer_size():
+            if transport is not None and stuck:
                 transport.abort()
         await self.authenticator.close()
         await self._release()
@@ -291,7 +343,8 @@ class ProxyServer:
         exchange = Exchange(
             profile=self.slug,
             method="WS" if websocket else request.method,
-            target=clean(mask_target(request.raw_path, secrets)),
+            # a tool that uses prehole as its HTTP proxy sends the whole URL: the log wants the path
+            target=clean(mask_target(_path_of(request.raw_path), secrets)),
             client=request.remote or "",
             http_version=f"{request.version.major}.{request.version.minor}",
             request_headers=capture(request.headers, secrets, config.secret_headers()),
@@ -360,14 +413,20 @@ class ProxyServer:
             response = refuse(400, "bad_request", "Unsupported Transfer-Encoding")
             response.force_close()
             return response
-        if not profile.listen.external and not loopback_host_ok(request.headers):
+        containers = auth.mode != "none"
+        if not profile.listen.external and not loopback_host_ok(
+            request.headers, containers=containers
+        ):
             return refuse(421, "misdirected", "The Host header does not name this machine")
-        if auth.mode == "none" and cross_site(request.headers, self.scheme, self.port):
-            return refuse(403, "cross_site", "A page from another site may not use this proxy")
-
-        # a browser resends stored Basic credentials for any page that asks
-        site = request.headers.get("Sec-Fetch-Site", "").lower()
-        if auth.mode == "basic" and site in ("cross-site", "same-site"):
+        # A tool with prehole as its HTTP proxy asks it for everything. What is meant for another
+        # server must not reach the backend, which would get that server's data and our credentials.
+        if (absolute := _ABSOLUTE_FORM.match(request.raw_path)) and not names_this_proxy(
+            absolute[0], self.port, containers=containers, external=profile.listen.external
+        ):
+            why = "This is prehole, which only passes on requests for its own backend"
+            return refuse(421, "misdirected", why)
+        foreign = {"none": cross_site, "basic": cross_site_basic}.get(auth.mode)
+        if foreign and foreign(request.headers, self.scheme, self.port):
             return refuse(403, "cross_site", "A page from another site may not use this proxy")
 
         message_auth = (
@@ -384,14 +443,9 @@ class ProxyServer:
             if auth.mode == "basic":
                 tracked.ex.user = config.secrets.local_user
 
-        # the client's idea of the authority never matters: only path and query are kept
-        target = request.raw_path
+        target = _path_of(request.raw_path)
         if request.method == "CONNECT":
             return refuse(403, "denied_by_prehole", "CONNECT is not allowed through prehole")
-        if absolute := _ABSOLUTE_FORM.match(target):
-            target = target[absolute.end() :]
-            if not target.startswith("/"):
-                target = "/" + target
         try:
             target.encode("utf-8")
             decision = config.policy.decide(
@@ -401,7 +455,21 @@ class ProxyServer:
             return refuse(400, "bad_path", "the path is not valid UTF-8")
         except BadPath as error:
             return refuse(400, "bad_path", str(error))
-        if not decision.allowed:
+        body = None
+        if decision.graphql:
+            body = RequestBody(request, tracked.request) if request.body_exists else None
+            # a server may take the query from the URL instead of the body that is checked
+            plain = body is not None and "?" not in target and json_only(request.headers)
+            try:
+                reads = plain and await body.complete() and only_reads(body.kept)
+            except Exception:
+                if body is None or not body.error:
+                    raise
+                return refuse(400, "bad_request", "The request body could not be read")
+            if not reads:
+                why = "read-only mode allows GraphQL queries here, and this is not one"
+                return refuse(403, "denied_by_prehole", why, rule=decision.rule)
+        elif not decision.allowed:
             return refuse(403, "denied_by_prehole", decision.reason, rule=decision.rule)
 
         assert self._session is not None  # noqa: S101
@@ -423,4 +491,4 @@ class ProxyServer:
                 open_sockets=self._websockets,
             )
             return await relay.run()
-        return await Forwarder(*arguments).run()
+        return await Forwarder(*arguments, body=body).run()

@@ -39,7 +39,7 @@ GAP = "    "
 STEPS = ("what", "where", "key", "leash", "open")
 # the hole widens and the words change as you get further down
 DEPTHS = (
-    (24, 12, "at the surface"),
+    (24, 12, "breaking ground"),
     (27, 13, "a little way down"),
     (30, 15, "past the topsoil"),
     (33, 16, "in the clay"),
@@ -504,6 +504,21 @@ class Wizard(DepthScreen):
         self._keys(("enter", "open it"), ("tab", "next field"), ("escape", "back"))
         name.focus()
 
+    def save_pending(self) -> str | None:
+        """Nothing here is kept until it is opened, so say so once something was filled in."""
+        address = self.query_one("#address", Input).value.strip()
+        typed = (
+            looks_like_url(self.query_one("#find", Input).value)
+            or (address and address != self._auto_address)
+            or self.answers
+            or self.step >= 3  # the leash, the name and the port have been chosen
+        )
+        if self.step == 2:
+            boxes = [self.query_one(f"#field-{i}", Input) for i in range(len(self.fields))]
+            pairs = zip(boxes, self.fields, strict=True)
+            typed = typed or any(box.value.strip() not in ("", f.default) for box, f in pairs)
+        return "What you filled in for the new hole is not kept." if typed else None
+
     def action_climb(self) -> None:
         if self.step == 0:
             find = self.query_one("#find", Input)
@@ -583,9 +598,12 @@ class Wizard(DepthScreen):
         app.dig(slug, "connect")
         sign_in = profile.oauth is not None and profile.oauth.flow == "browser"
         if missing:
-            app.push_screen(
-                AskSecrets(slug, missing), lambda _: app.sign_in(slug) if sign_in else None
-            )
+
+            def answered(saved: bool | None) -> None:
+                if sign_in and saved is not None:  # None: the dialog was taken away
+                    app.sign_in(slug)
+
+            app.push_screen(AskSecrets(slug, missing), answered)
         elif sign_in:
             app.sign_in(slug)
 

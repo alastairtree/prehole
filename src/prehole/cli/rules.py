@@ -118,16 +118,24 @@ def test(
         engine = PolicyEngine(profile.policy)
     except ValueError as error:
         raise CliError(str(error)) from None
+    decision = None
     try:
         decision = engine.decide(method, path.partition("?")[0], {})
         allowed, reason, rule = decision.allowed, decision.reason, decision.rule
     except BadPath as error:
         allowed, reason, rule = False, str(error), ""
     what = f"{method.upper()} {printable(path)}"
+    if decision is not None and decision.graphql and "?" not in path:
+        # exit 1: a script that asks first must not take "it depends" for yes
+        why = "only if it is a GraphQL query: the body decides"
+        emit(styled(("depends", style.GOLD), f"  {what}  ({why})"))
+        raise typer.Exit(1)
     if allowed:
         why = f"matches {rule}" if rule else "no rule stops it"
         emit(styled(("allowed", style.TEAL), f"  {what}  ({why})"))
         return
+    if decision is not None and decision.graphql:
+        reason = "a GraphQL query goes in the body, not the URL"
     why = f"{reason}: {rule}" if rule and rule != "read_only" else reason
     emit(styled(("denied", style.ROSE), f"  {what}  ({why})"))
     raise typer.Exit(1)

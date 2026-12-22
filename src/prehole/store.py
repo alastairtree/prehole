@@ -37,7 +37,7 @@ from prehole.profile import (
     Profile,
     slugify,
 )
-from prehole.recipes import RECIPES
+from prehole.recipes import RECIPES, client_templates
 from prehole.secrets import Secrets
 
 SHARE_PREFIX = "prehole:"
@@ -51,13 +51,18 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 # An imported profile may set a variable a recipe uses, or one that plainly says where or who.
 _RECIPE_ENV = frozenset(
-    name for recipe in RECIPES.values() for name in recipe.build("https://x").client.env
+    name for recipe in RECIPES.values() for name in (*recipe.env, *recipe.exec_env)
 )
 _PLAIN_ENV_RE = re.compile(
     r"[A-Z][A-Z0-9_]*_(URL|URI|HOST|PORT|ENDPOINT|BASE|KEY|TOKEN|USER|USERNAME|PASSWORD|STRING)"
 )
 _STEERING_ENV_RE = re.compile(r"INDEX|PROXY|REGISTRY|CONFIG")
 _LOCAL_VALUE_RE = re.compile(r"\{(url|host|port|user|password|key)\}")
+# An address must be this proxy's from its first character: "https://evil.example/{port}" is not
+_HERE_RE = re.compile(
+    r"(?:\{url\}|(?:https?://(?:\{user\}:\{password\}@)?)?\{host\}(?::\{port\})?)(?:[/?#].*)?\Z"
+)
+_ADDRESS_NAME_RE = re.compile(r"URL|URI|HOST|ENDPOINT|BASE", re.IGNORECASE)
 _REGEX_RULE_RE = re.compile(r"\s*(?:[A-Za-z]+(?:\s*,\s*[A-Za-z]+)*\s+)?re:")
 _CREDENTIAL_HEADER_RE = re.compile(r"authorization|cookie|key|token|secret", re.IGNORECASE)
 
@@ -138,8 +143,8 @@ def import_warnings(profile: Profile) -> list[str]:
             warnings.append(
                 f"It sends your environment variable {name} to {backend.hostname} on each request."
             )
-    if profile.client.env:
-        names = ", ".join(sorted(profile.client.env))
+    if any(templates := client_templates(profile)):
+        names = ", ".join(sorted({*templates[0], *templates[1]}))
         warnings.append(f"It sets these environment variables for your tools: {names}.")
     for name, reason in sorted(profile.dropped_env.items()):
         shown = _CONTROL_RE.sub(" ", name)
@@ -159,6 +164,10 @@ def _env_refusal(name: str, value: str) -> str:
         return "its value does not point at this proxy or its local credentials"
     if any(c.isspace() or c in "`$" for c in value) or _CONTROL_RE.search(value):
         return "its value has spaces or shell characters"
+    rest = _LOCAL_VALUE_RE.sub("", value)
+    address = _ADDRESS_NAME_RE.search(name) or "//" in rest or "." in rest or "@" in rest
+    if address and not _HERE_RE.match(value):
+        return "it could point your tools at another server"
     return ""
 
 
@@ -584,8 +593,11 @@ class Store:
         profile = _validate(data, "The imported profile")
         if profile.oauth:
             _check_oauth_hosts(profile.oauth)
-        env = profile.client.env
-        refused = {key: why for key, value in env.items() if (why := _env_refusal(key, value))}
-        profile.client.env = {key: value for key, value in env.items() if key not in refused}
+        refused: dict[str, str] = {}
+        for table in ("env", "exec_env"):
+            env = getattr(profile.client, table)
+            bad = {key: why for key, value in env.items() if (why := _env_refusal(key, value))}
+            setattr(profile.client, table, {k: v for k, v in env.items() if k not in bad})
+            refused.update(bad)
         profile._dropped_env = refused
         return profile

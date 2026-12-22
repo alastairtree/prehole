@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -10,11 +11,13 @@ from pydantic import ValidationError
 from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
+from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, VerticalScroll
+from textual.message import Message
 from textual.widget import Widget
-from textual.widgets import Input, Select, Static
+from textual.widgets import Input, Select, Static, TextArea
 
-from prehole import style
+from prehole import DOCS_URL, style
 from prehole.profile import Profile
 from prehole.store import StoreError
 from prehole.tui.toggle import Toggle, flat
@@ -30,20 +33,93 @@ class Kind:
     """How a value is shown in a text box, and read back from it."""
 
     show: Callable[[Any], str]
-    read: Callable[[str], Any]
+    read: Callable[..., Any]  # a table is also given what it was before
+    lines: bool = False  # an entry per line, in a box of its own
+    table: bool = False  # read with the old value, to keep the entries left alone
+    separator: str = ""  # what a part must not hold, as it would be split there
+
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def _pairs(separator: str) -> Kind:
-    def read(text: str) -> dict[str, str]:
+    def show(value: dict[str, str]) -> str:
+        return " ;; ".join(f"{k}{separator}{x}" for k, x in value.items())
+
+    def read(text: str, old: dict[str, str]) -> dict[str, str]:
+        # an entry left as it was shown keeps its exact value, spaces and all
+        kept = {show({k: x}).strip(): (k, x) for k, x in old.items()}
         out = {}
         for part in filter(None, (p.strip() for p in text.split(";;"))):
-            name, found, value = part.partition(separator)
-            if not found:
-                raise ValueError(f"write it as name{separator}value, with ;; between several")
-            out[name.strip()] = value.strip()
+            if part in kept:
+                name, value = kept[part]
+            else:
+                name, found, value = part.partition(separator)
+                if not found:
+                    raise ValueError(f"write it as name{separator}value, with ;; between several")
+                name, value = name.strip(), value.strip()
+            out[name] = value
         return out
 
-    return Kind(lambda v: " ;; ".join(f"{k}{separator}{x}" for k, x in v.items()), read)
+    return Kind(show, read, table=True, separator=";;")
+
+
+def _lines(
+    shown: str, separators: str, name_ok: re.Pattern[str] | None = None, *, fold: bool = False
+) -> Kind:
+    """A table as `name<shown>value` lines, split at the first of `separators`.
+
+    With `fold`, names that differ only in case are the same name.
+    """
+    split = re.compile(f"[{separators}]")
+
+    def show(value: dict[str, str]) -> str:
+        return "\n".join(f"{k}{shown}{x}" for k, x in value.items())
+
+    def read(text: str, old: dict[str, str]) -> dict[str, str]:
+        # a line left as it was shown keeps its exact name and value, spaces and all
+        kept = {show({k: x}): (k, x) for k, x in old.items()}
+        out: dict[str, str] = {}
+        seen: set[str] = set()
+        for number, line in enumerate(text.split("\n"), 1):
+            if not line.strip():
+                continue
+            if line in kept:
+                name, value = kept[line]
+            else:
+                parts = split.split(line, maxsplit=1)
+                name = parts[0].strip()
+                if len(parts) < 2 or not name:
+                    raise ValueError(f"line {number}: write it as NAME{shown}value")
+                if name_ok and not name_ok.fullmatch(name):
+                    raise ValueError(f"line {number}: a name has only letters, digits and _")
+                value = parts[1].strip()
+            same = name.lower() if fold else name
+            if same in seen:
+                raise ValueError(f"line {number}: {name} is there twice")
+            seen.add(same)
+            out[name] = value
+        return out
+
+    return Kind(show, read, lines=True, table=True)
+
+
+def _unshowable(kind: Kind, value: Any) -> str:
+    """Why a value cannot be written into its box and read back as it is, or ""."""
+    if isinstance(value, dict):
+        parts = [*value, *value.values()]
+    elif isinstance(value, list):
+        parts = value
+    else:
+        parts = [value]
+    for part in (p for p in parts if isinstance(p, str)):
+        if "\n" in part or "\r" in part:
+            return "holds a line break"
+        if clean(part) != part:
+            return "holds a control or hidden character"
+        if kind.separator and kind.separator in part:
+            return f"holds {kind.separator}"
+    return ""
 
 
 def _number(cast_to: type[int] | type[float]) -> Kind:
@@ -60,7 +136,8 @@ TEXT = Kind(str, str.strip)
 WHOLE = _number(int)
 DECIMAL = _number(float)
 WORDS = Kind(" ".join, lambda t: t.replace(",", " ").split())
-HEADERS = _pairs(": ")
+HEADER_LINES = _lines(": ", ":=", fold=True)
+ENV_LINES = _lines("=", "=", _ENV_NAME)
 PARAMS = _pairs("=")
 
 Choices = list[tuple[str, Any]]
@@ -140,7 +217,12 @@ GROUPS: list[tuple[str, list[Setting]]] = [
     (
         "headers",
         [
-            S("headers.set", "add headers", "Name: {secret:NAME} ;; …  no real secrets", HEADERS),
+            S(
+                "headers.set",
+                "add headers",
+                "one Name: value per line; a secret is {secret:NAME}",
+                HEADER_LINES,
+            ),
             S("headers.remove", "remove headers", "names, separated by spaces", WORDS),
         ],
     ),
@@ -186,10 +268,60 @@ GROUPS: list[tuple[str, list[Setting]]] = [
         ],
     ),
     (
-        "tools",
-        [S("client.env", "variables", "NAME={url} ;; … {user} {password} {key}", _pairs("="))],
+        "variables for tools",
+        [
+            S(
+                "client.env",
+                "extra variables",
+                "prehole env and prehole exec set these too, besides the recipe's own",
+                ENV_LINES,
+            ),
+            S(
+                "client.exec_env",
+                "only for exec",
+                "just for the command prehole exec runs: too far-reaching for a shell",
+                ENV_LINES,
+            ),
+        ],
     ),
 ]
+
+# a line under a group's heading
+NOTES = {
+    "variables for tools": "e.g. MY_API_URL={url}   also {host} {port} {user} {password} {key}"
+}
+
+_REFERENCE = DOCS_URL + "reference/configuration/"
+
+
+def section_of(path: str) -> str:
+    """The table of the profile file a setting is in, "" for the top level."""
+    return path.rpartition(".")[0].partition(".")[0]
+
+
+def anchor_of(path: str) -> str:
+    """The id of a setting, or a section, on the configuration page."""
+    return path.replace(".", "-").replace("_", "-") or "top-level"
+
+
+def docs_url(anchor: str = "") -> str:
+    return f"{_REFERENCE}#{anchor}" if anchor else _REFERENCE
+
+
+class DocsLink(Static):
+    """A few words that open the docs when clicked."""
+
+    class Asked(Message):
+        def __init__(self, anchor: str) -> None:
+            super().__init__()
+            self.fragment = anchor
+
+    def __init__(self, anchor: str, label: str = "docs ↗", **more: Any) -> None:
+        super().__init__(Text(label), **more)
+        self.fragment = anchor
+
+    def on_click(self) -> None:
+        self.post_message(self.Asked(self.fragment))
 
 
 def plain(error: ValidationError) -> str:
@@ -202,20 +334,32 @@ def plain(error: ValidationError) -> str:
 class Field(Horizontal):
     """A label, its control, and a line of help that turns into the error."""
 
-    def __init__(self, setting: Setting, value: Any) -> None:
+    def __init__(self, setting: Setting, value: Any, file: str) -> None:
         super().__init__(classes="field")
         self.setting = setting
         self.value = value
+        self.file = file  # where to edit what a box cannot hold
+        self.locked = ""  # why the box cannot be typed in
         self.shown = ""  # what a text box was last given
-        if setting.choices is None and not setting.switch:
-            self.shown = clean(setting.kind.show(value))
+        self.problem = False  # the help line holds an error
+        if self.is_text:
+            self.shown = self._display(value)
+            self.locked = _unshowable(setting.kind, value)
+
+    @property
+    def is_text(self) -> bool:
+        return self.setting.choices is None and not self.setting.switch
+
+    def _display(self, value: Any) -> str:
+        return clean(self.setting.kind.show(value), keep="\n")
 
     def compose(self) -> ComposeResult:
         s = self.setting
         yield Static(Text(s.label), classes="label")
         control: Widget
+        keys = SettingsTab.FIELD_KEYS
         if s.switch:
-            control = Toggle(bool(self.value))
+            control, keys = Toggle(bool(self.value)), SettingsTab.CHOICE_KEYS
         elif s.choices is not None:
             index = next((i for i, c in enumerate(s.choices) if c[1] == self.value), 0)
             control = Select(
@@ -224,17 +368,41 @@ class Field(Horizontal):
                 allow_blank=False,
                 compact=True,
             )
+            keys = SettingsTab.CHOICE_KEYS
+        elif s.kind.lines:
+            control = TextArea(self.shown, soft_wrap=False, tab_behavior="focus", compact=True)
+            control.disabled = bool(self.locked)
+            keys = SettingsTab.LINES_KEYS
         else:
             control = flat(Input(self.shown, select_on_focus=False))
-        control.__dict__["KEYS"] = SettingsTab.FIELD_KEYS
+            control.disabled = bool(self.locked)
+        control.__dict__["KEYS"] = keys
         yield control
-        yield Static(Text(s.help), classes="help")
+        yield Static(self._resting(), classes="help")
 
-    def say(self, message: str, colour: str) -> None:
+    def _resting(self) -> Text:
+        if not self.locked:
+            return Text(self.setting.help)
+        where = f"edit {self.setting.path} in {self.file}"
+        return Text(f"{self.locked}: {where}", style.GOLD)
+
+    def _write(self, message: str, colour: str) -> None:
         self.query_one(".help", Static).update(Text(clean(message), colour))
 
+    def say(self, message: str, colour: str) -> None:
+        self.problem = colour == style.ROSE
+        self._write(message, colour)
+
     def rest(self) -> None:
-        self.say(self.setting.help, style.MUTED)
+        self.problem = False
+        self.query_one(".help", Static).update(self._resting())
+
+    def _box(self) -> Input | TextArea:
+        return self.query_one(TextArea) if self.setting.kind.lines else self.query_one(Input)
+
+    def _typed(self) -> str:
+        box = self._box()
+        return box.text if isinstance(box, TextArea) else box.value
 
     def show(self, value: Any) -> None:
         """Take up a value saved elsewhere."""
@@ -242,20 +410,34 @@ class Field(Horizontal):
             return
         self.value = value
         s = self.setting
-        with self.prevent(Select.Changed, Input.Changed):
+        with self.prevent(Select.Changed, Input.Changed, TextArea.Changed):
             if s.switch:
                 self.query_one(Toggle).set(bool(value))
             elif s.choices is not None:
                 index = next((i for i, c in enumerate(s.choices) if c[1] == value), 0)
                 self.query_one(Select).value = index
             else:
-                self.shown = self.query_one(Input).value = clean(s.kind.show(value))
+                self.shown = self._display(value)
+                self.locked = _unshowable(s.kind, value)
+                box = self._box()
+                if isinstance(box, TextArea):
+                    box.text = self.shown
+                else:
+                    box.value = self.shown
+                box.disabled = bool(self.locked)  # not read-only: keys typed there would act
+                self.rest()
 
     @property
     def edited(self) -> bool:
         """Whether a text box holds something the person typed and has not saved."""
-        boxes = self.query(Input)
-        return bool(boxes) and self.setting.choices is None and boxes.first().value != self.shown
+        if not self.is_text or self.locked or not self.query("Input, TextArea"):
+            return False
+        return self._typed() != self.shown
+
+    def saved(self, value: Any) -> None:
+        self.value = value
+        if self.is_text:
+            self.shown = self._typed()
 
     def current(self) -> Any:
         s = self.setting
@@ -263,7 +445,9 @@ class Field(Horizontal):
             return self.query_one(Toggle).value
         if s.choices is not None:
             return s.choices[cast("int", self.query_one(Select).value)][1]
-        return s.kind.read(self.query_one(Input).value)
+        if s.kind.table:
+            return s.kind.read(self._typed(), self.value)
+        return s.kind.read(self._typed())
 
 
 def _get(data: dict[str, Any], path: str) -> Any:
@@ -278,8 +462,15 @@ class SettingsTab(VerticalScroll, can_focus=True):
     DEFAULT_CSS = f"""
     SettingsTab {{ padding: 0 1; scrollbar-size-vertical: 1; }}
     SettingsTab:focus {{ background-tint: 0%; }}
-    SettingsTab .group {{ color: {style.AMBER}; text-style: bold; margin-top: 1; height: 1; }}
+    SettingsTab .group {{ margin-top: 1; height: 1; }}
     SettingsTab .group.first {{ margin-top: 0; }}
+    SettingsTab .group Static {{ width: auto; margin-right: 3; color: {style.MUTED}; }}
+    SettingsTab .group .title {{ color: {style.AMBER}; text-style: bold; }}
+    SettingsTab DocsLink:hover {{ color: {style.AMBER}; }}
+    SettingsTab .note {{ color: {style.MUTED}; height: auto; }}
+    SettingsTab #where {{
+        dock: bottom; height: 1; width: 1fr; text-align: right; color: {style.MUTED};
+    }}
     SettingsTab .field {{ height: auto; min-height: 1; }}
     SettingsTab .label {{ width: 20; color: {style.TEXT}; }}
     SettingsTab .help {{ width: 1fr; height: auto; color: {style.MUTED}; padding-left: 2; }}
@@ -296,16 +487,40 @@ class SettingsTab(VerticalScroll, can_focus=True):
     }}
     SettingsTab.narrow .help {{ column-span: 2; padding-left: 18; }}
     """
-    KEYS: ClassVar[Keys] = [("tab", "next setting"), ("1", "traffic"), ("escape", "climb up")]
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("k,f1", "docs", "docs for this setting"),
+        Binding("ctrl+s", "save", "save this box", show=False),
+    ]
+    KEYS: ClassVar[Keys] = [
+        ("tab", "next setting"),
+        ("k", "docs"),
+        ("1", "traffic"),
+        ("escape", "climb up"),
+    ]
+    # in a text field `k` is typed, so f1 is the one offered there
     FIELD_KEYS: ClassVar[Keys] = [
         ("enter", "apply"),
         ("tab", "next"),
+        ("f1", "docs"),
         ("escape", "apply, leave"),
+    ]
+    CHOICE_KEYS: ClassVar[Keys] = [
+        ("enter", "apply"),
+        ("tab", "next"),
+        ("k", "docs"),
+        ("escape", "apply, leave"),
+    ]
+    LINES_KEYS: ClassVar[Keys] = [
+        ("tab", "save, next"),
+        ("ctrl+s", "save"),
+        ("f1", "docs"),
+        ("escape", "save, leave"),
     ]
 
     def __init__(self, slug: str) -> None:
         super().__init__()
         self.slug = slug
+        self.last: Field | None = None  # what the docs key is about
 
     @property
     def prehole(self) -> PreholeApp:
@@ -326,10 +541,18 @@ class SettingsTab(VerticalScroll, can_focus=True):
         for title, settings in GROUPS:
             if title == "single sign-on" and data.get("oauth") is None:
                 continue
-            yield Static(title, classes="group" if shown else "group first")
+            section = section_of(settings[0].path)
+            with Horizontal(classes="group" if shown else "group first"):
+                yield Static(Text(title), classes="title")
+                yield Static(Text(f"[{section}]" if section else "top level"), classes="section")
+                yield DocsLink(anchor_of(section))
             shown += 1
+            if note := NOTES.get(title):
+                yield Static(Text(note), classes="note")
             for setting in settings:
-                yield Field(setting, _get(data, setting.path))
+                value = _get(data, setting.path)
+                yield Field(setting, value, f"profiles/{self.slug}.toml")
+        yield DocsLink("", "settings reference ↗", id="where")
 
     def on_resize(self, event: events.Resize) -> None:
         self.set_class(event.size.width < 100, "narrow")
@@ -339,7 +562,7 @@ class SettingsTab(VerticalScroll, can_focus=True):
         if data is None:
             return
         for field in self.query(Field):
-            if field.edited or (field.has_pseudo_class("focus-within") and not field.query(Input)):
+            if field.edited or (field.has_pseudo_class("focus-within") and not field.is_text):
                 continue
             if field.setting.path.startswith("oauth.") and data.get("oauth") is None:
                 continue
@@ -349,12 +572,13 @@ class SettingsTab(VerticalScroll, can_focus=True):
     async def apply(self, field: Field) -> bool:
         """Save one field if it changed; say what is wrong in place if it cannot be."""
         path = field.setting.path
-        text_box = field.setting.choices is None and not field.setting.switch
-        if text_box and not field.edited:
+        if field.is_text and not field.edited:
             field.rest()  # an untouched box must not undo a change made elsewhere
             return True
         try:
             value = field.current()
+            if not field.is_text and value == field.value:
+                return True  # a list saying what it already showed, as it does when built
 
             def change(profile: Profile) -> Profile | None:
                 data = profile.model_dump(by_alias=True)
@@ -374,9 +598,7 @@ class SettingsTab(VerticalScroll, can_focus=True):
         except (ValueError, StoreError, OSError) as error:
             field.say(f"not saved: {error}", style.ROSE)
             return False
-        field.value = value
-        if text_box:
-            field.shown = field.query_one(Input).value
+        field.saved(value)
         await self.prehole.supervisor.refresh()
         field.say("✓ saved", style.TEAL)
         self.set_timer(2.5, field.rest)
@@ -404,6 +626,37 @@ class SettingsTab(VerticalScroll, can_focus=True):
         if field := self._field_of(event.input):
             await self.apply(field)
 
+    def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        if field := self._field_of(event.widget):
+            self.last = field
+            self._point(field, typing=field.is_text)
+
     async def on_descendant_blur(self, event: events.DescendantBlur) -> None:
-        if isinstance(event.widget, Input) and (field := self._field_of(event.widget)):
+        if not (field := self._field_of(event.widget)):
+            return
+        if self.last is field:
+            self._point(field, typing=False)
+        if isinstance(event.widget, Input | TextArea):
             await self.apply(field)
+
+    def _point(self, field: Field, *, typing: bool) -> None:
+        """Say in the corner what the setting is called in the file, and where to read on."""
+        path = field.setting.path
+        if where := self.query("#where"):
+            link = where.first(DocsLink)
+            link.fragment = anchor_of(path)
+            key = "f1" if typing else "k"
+            link.update(Text.assemble((path, style.TEXT), f"   {key} docs ↗"))
+
+    async def action_save(self) -> None:
+        if (focused := self.screen.focused) and (field := self._field_of(focused)):
+            await self.apply(field)
+
+    def action_docs(self) -> None:
+        self.open_docs(anchor_of(self.last.setting.path) if self.last else "")
+
+    def on_docs_link_asked(self, event: DocsLink.Asked) -> None:
+        self.open_docs(event.fragment)
+
+    def open_docs(self, anchor: str) -> None:
+        self.prehole.show_page(docs_url(anchor))

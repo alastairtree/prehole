@@ -9,22 +9,39 @@ bytes. Each screen shows less than it knows, and one key goes deeper.
 - Colours only from `prehole.style`. Amber is the accent (focus, the rim, keys). Teal is reading and
   good news, violet is writing, rose is refused or broken, gold is "look at this soon", muted is
   everything secondary. Never colour alone: a glyph or a word says the same.
-- Background `BG` everywhere, `PANEL` for raised things, borders `RIM`, focused border `AMBER`,
+- Background `BG` everywhere, `PANEL` for raised things, `BAR` for the header and key bar, borders `RIM`, focused border `AMBER`,
   always `round`. One blank column inside a border. No other border styles.
 - Words are lower case, short and calm: `open`, `shut`, `signed in`, `read-only`. Titles are the
   friendly name. No exclamation marks.
+- Colours: `tui/terminal.py` asks for full colour (`COLORTERM=truecolor`) before Textual is
+  imported, where the terminal is known to have it but does not say (Windows Terminal, WSL, ...);
+  `PREHOLE_COLORS=truecolor|256|16` overrides it. A terminal with 256 colours gets the hole's own
+  dithered ramp (`hole.py`) and greys for the dark colours (`xterm.py`). Every colour picked there
+  must survive Rich's rounding, which a test checks.
 - Motion: the hole, the lanes, a sparkline. Nothing else moves. `m` stops all of it, as do
   `PREHOLE_MOTION=0` and `NO_COLOR`-style terminals (`TEXTUAL_ANIMATIONS=none`). Idle motion is
   slow; no traffic, no work beyond the hole's own timer.
 - The top line of every screen is the same `DepthBar`:
-  `◉ prehole   surface ▸ Prefect ▸ #1042                         3 open · 1 shut   ▽ 2 deep`
-  and the bottom line the same `KeyBar`: at most seven keys for what is focused, amber key + muted
-  word, `? more` last (not while a text field has the focus, where `?` types). A click on a key
-  does what the key does; a range like `1-5` is muted and is not a button. Everything else is in
-  `?` and the command palette (`ctrl+p`).
+  `◉ prehole   surface ▸ Prefect ▸ #1042          3 open · 1 shut   ▽ 2 levels deep`
+  On the surface there is nothing to name, so it is `◉ prehole` alone and `▽ surface level`. A
+  click on a name (or `prehole`) climbs there, a click on the level indicator opens "where am i";
+  both light up under the mouse. From 30 rows up there is a blank line under it.
+- The bottom line is always the same `KeyBar`: at most seven keys for what is focused, amber key +
+  muted word, `? more` last (not while a text field has the focus, where `?` types). A click on a
+  key does what the key does; a range like `1-5` is muted and is not a button. Everything else is
+  in `?` and the command palette (`ctrl+p`).
+- Climbing (a crumb, "where am i", or `esc` from a level that can hold something typed) goes
+  through `PreholeApp.climb_to`, which lets the field being edited save, and asks before losing
+  what cannot be saved. Answering no puts the focus back where it was.
+- A dialog taken off the screen before it was answered (its proxy is removed, or the person digs
+  elsewhere) is answered with `None`, which means no: `PreholeApp.pop_screen` sees to it, so
+  nothing waits for ever.
+- Pages are opened only by `PreholeApp.show_page` and `browse` (also used by the sign-in dialog):
+  the browser runs apart, so what it prints stays off the screen; text browsers are refused; where
+  nothing can open it, the address is copied and shown.
 - `q` and `ctrl+q` first take the focus off the field being edited, so that it saves; if something
-  cannot be saved, they ask before leaving (again `ctrl+q` leaves). A tab may offer
-  `save_pending()`, returning the problem or `None`.
+  cannot be saved, they ask before leaving (again `ctrl+q` leaves). A tab, or a screen, may offer
+  `save_pending()`, returning the problem or `None`. The wizard does, once something was filled in.
 - Text from outside (names, addresses, errors) is drawn through `clean()` and never read as
   markup.
 
@@ -41,6 +58,13 @@ one of a few dry jokes). Right: a scrolling list of `ProxyCard`s, 4 lines plus b
 │ ● signed in as ada · renews in 4m                                             │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
+
+With proxies but none open (an error counts as not open) the hole shuts: the swirl stops and goes
+dark, the lip turns rose and a board slides across it, like a no-entry sign (`Hole.set_closed`,
+0.6 s each way; at once when motion is off or it has not been seen yet). The tip reads
+`all shut` / `space opens one`; when no shut one can simply be opened it says `e changes a taken
+port` or `space tries again` instead, and a card with a taken port offers `e`, not `space`. Under the tip, and on first start, `docs ↗` (key `D`, anywhere)
+opens the guides in a browser and shows their address (copied where there is no browser).
 
 A shut proxy is dimmed to two lines. A proxy that needs a person (sign-in, port in use, broken
 file) says what to do and which key does it. Read-only is a filled violet-free badge in teal, and
@@ -65,15 +89,33 @@ and `enter` opens it. Sensible defaults everywhere, so `enter` all the way throu
 **Dig** (one proxy): its card's lane stays on top. Tabs `1`-`5`:
 - *Traffic*: live table (time, method, path, status, ms, size, note), newest at the bottom, follows
   until you move up; `f` follows again. `/` filters with plain words: `post 5xx refused flow_runs`.
-  `h` picks another day from the logs. Header line: per-method counts, statuses, p50/p95.
-- *Connect*: the env lines and a ready `prehole exec`, `c` copies; how to change the credentials
-  (`g` new ones).
-- *Sign-in* (OAuth) or *Credentials* (headers): who, since when, a bar of the token's remaining
+  `h` picks another day from the logs. `X` clears them: it asks first, saying how much goes,
+  and empties the files, the table and the counters. Header line: per-method counts, statuses, p50/p95,
+  and at its right end a muted `clear X` that does the same on a click.
+- *Connect*: two choosers, the tool or plain curl (`t`, only for a recipe with a tool) and the
+  shell (`o`: PowerShell, bash / zsh, fish, `.env`; kept in `ui.json`). Then boxes that copy when
+  clicked: that view's variables (`c`), the line that sets them all (`s`), a command to run then
+  (`r`) and one through `prehole exec` (`e`); for `.env` the variables only. Below, what the local
+  credentials are for; `v` shows the password, `g` makes new ones.
+  Nothing is offered that cannot work, and a gold line says why: a recipe's variables need one way
+  of signing in (read from their `{key}`, `{user}` and `{password}`), so behind another only curl is
+  shown; a shut proxy with port 0 has no address yet, so only the `exec` line is. Curl lines name
+  prehole's own certificate with `--cacert`. When prehole runs on Windows and a Unix shell is chosen
+  (WSL, Git Bash), lines say `prehole.exe`, a muted line links to the WSL guide, and there is no
+  curl `exec` line, as it needs `sh` on Windows.
+- *Backend sign-in* (OAuth) or *backend credentials* (headers): a line saying these go on every
+  request to the backend and never reach a tool; then who, since when, a bar of the token's remaining
   life, when the session must end, `l` sign in, `u` refresh now, `o` sign out.
 - *Rules*: read-only switch, allow and deny lists to edit, and a "try it" line: type
   `DELETE /api/x`, see the verdict and the rule while typing.
 - *Settings*: everything else, grouped, plain-language labels, each with one line of help. Saved
-  and applied as you leave a field; errors in place.
+  and applied as you leave a field; errors in place. Tables (added headers, variables for tools)
+  are a three-line box with one entry per line; entries left alone keep their exact value. A value a
+  box cannot show (a line break, a control or hidden character) disables it, and the help line says
+  where to edit the file. Each group names its table in the file and has
+  `docs ↗`; the bottom right corner names the file key of the setting you are on, and `k` (`f1`
+  while typing) or a click opens it in `docs/reference/configuration.md`, where every setting has
+  an anchor and its label here (`tests/test_docs.py` holds the two together).
 
 **Request** (one exchange): request and response side by side (stacked when narrow): headers,
 body pretty printed and highlighted (JSON), timing. Keys: `y` copy as curl (through the proxy,
@@ -83,12 +125,21 @@ rule they are about to add), `p` again: send it again (asks first unless it is a
 **Bytes**: hex view of the body. The bottom. "Bedrock. It's just bytes from here."
 
 **Sign-in dialog**: opens the browser, shows the address (`c` copies) and a field to paste the
-callback address when the browser is on another machine. Closes itself when done.
+callback address when the browser is on another machine. Where no browser can be opened the
+address is copied, and it says so. Closes itself when done.
 
-**Field notes** (`F`, or `ctrl+p`): twelve small finds, one per feature worth knowing, shown as
-`· · ·` and a hint until you have done it, then a little fossil glyph, its name and what it is for.
-A find shows one quiet toast. Kept in `~/.prehole/finds.json`. It is the tour, for people who skip
-tours.
+**Where am i** (`w`, a click on the level indicator, or `ctrl+p`): the hole in cross-section, a row
+per level, surface, a proxy, a request, bytes. Levels you are at or above have their names and a lit
+shaft; those above are buttons (click, or up/down and `enter`); deeper ones say how to get there.
+
+**Prehole exploration guide** (`F`, or `ctrl+p`): twelve small finds, one per feature worth
+knowing, shown as `· · ·` and a hint until you have done it, then a little fossil glyph, its name
+and what it is for. A find shows one quiet toast. Kept in `~/.prehole/finds.json`. It is the tour,
+for people who skip tours.
+
+**Starting**: `prehole` alone never imports the commands (`cli/__init__.py`), writes
+`◉ prehole   digging…` to stderr before anything heavy, and wipes it as Textual takes the screen.
+Slow imports that the first frame does not need belong inside the function that needs them.
 
 ## Rules for code
 

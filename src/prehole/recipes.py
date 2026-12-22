@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from prehole.profile import DEFAULT_LOGIN_PORT, Client, Headers, LocalAuth, OAuth, Policy, Profile
+from prehole.profile import DEFAULT_LOGIN_PORT, Headers, LocalAuth, OAuth, Policy, Profile
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,13 @@ class Recipe:
     url: str = ""  # the backend's address when it is always the same
     secret_prompts: tuple[SecretPrompt, ...] = ()
     needs_oauth: bool = False  # the caller finds (or asks for) the sign-in settings
+    tool: str = ""  # what the variables are for, such as "gh CLI"; empty when there is none
+    # variables for that tool, as in profile.client: they apply to every profile made from this
+    env: Mapping[str, str] = field(default_factory=dict)
+    # only for `prehole exec` with the tool itself (the first word of exec_example)
+    exec_env: Mapping[str, str] = field(default_factory=dict)
+    example: str = ""  # a command for a shell where `env` is set; $NAME is a variable
+    exec_example: tuple[str, ...] = ()  # the words after `prehole exec NAME --`
     make: Callable[[str, str], dict] | None = None  # (url, header) -> extra Profile fields
 
     def build(self, url: str = "", *, oauth: OAuth | None = None, header: str = "") -> Profile:
@@ -50,17 +58,22 @@ def _bearer(url: str, header: str) -> dict:
     return {"headers": Headers(set={"Authorization": "Bearer {secret:token}"})}
 
 
-def _sdk(header: str, value: str, env: dict[str, str]) -> Callable[[str, str], dict]:
+def _sdk(header: str, value: str) -> Callable[[str, str], dict]:
     """For SDKs that send their API key in `header`: the local key goes where theirs would."""
 
     def make(url: str, _: str) -> dict:
         return {
             "headers": Headers(set={header: value}),
             "local_auth": LocalAuth(mode="header", header=header),
-            "client": Client(env=dict(env)),
         }
 
     return make
+
+
+def _github(url: str, header: str) -> dict:
+    # most of GitHub's tools ask with GraphQL, which is a POST even when it only reads
+    make = _sdk("Authorization", "Bearer {secret:token}")
+    return {**make(url, header), "policy": Policy(read_only_allow=["GRAPHQL /graphql"])}
 
 
 # Prefect searches, counts and polls with POST. None of these patterns matches a route that writes.
@@ -93,12 +106,10 @@ def _prefect(url: str, _: str) -> dict:
     return {
         "local_auth": LocalAuth(websocket_message=True),
         "policy": Policy(read_only_allow=list(PREFECT_READS)),
-        "client": Client(
-            env={"PREFECT_API_URL": "{url}/api", "PREFECT_API_AUTH_STRING": "{user}:{password}"}
-        ),
     }
 
 
+_MODELS = "from openai import OpenAI; print(OpenAI().models.list())"
 _REDIRECT = f"`http://127.0.0.1:{DEFAULT_LOGIN_PORT}/callback`"
 
 RECIPES: dict[str, Recipe] = {
@@ -156,6 +167,10 @@ RECIPES: dict[str, Recipe] = {
             icon="◆",
             needs_oauth=True,
             make=_prefect,
+            tool="prefect CLI",
+            env={"PREFECT_API_URL": "{url}/api", "PREFECT_API_AUTH_STRING": "{user}:{password}"},
+            example="prefect flow-run ls",
+            exec_example=("prefect", "flow-run", "ls"),
         ),
         Recipe(
             key="openai",
@@ -168,11 +183,12 @@ RECIPES: dict[str, Recipe] = {
             secret_prompts=(
                 SecretPrompt("api_key", "API key", "https://platform.openai.com/api-keys"),
             ),
-            make=_sdk(
-                "Authorization",
-                "Bearer {secret:api_key}",
-                {"OPENAI_BASE_URL": "{url}/v1", "OPENAI_API_KEY": "{key}"},
-            ),
+            make=_sdk("Authorization", "Bearer {secret:api_key}"),
+            # the openai package has no command of its own any more, so: a line of Python
+            tool="Python SDK",
+            env={"OPENAI_BASE_URL": "{url}/v1", "OPENAI_API_KEY": "{key}"},
+            example=f'python -c "{_MODELS}"',
+            exec_example=("python", "-c", _MODELS),
         ),
         Recipe(
             key="anthropic",
@@ -185,11 +201,11 @@ RECIPES: dict[str, Recipe] = {
             secret_prompts=(
                 SecretPrompt("api_key", "API key", "https://console.anthropic.com/settings/keys"),
             ),
-            make=_sdk(
-                "x-api-key",
-                "{secret:api_key}",
-                {"ANTHROPIC_BASE_URL": "{url}", "ANTHROPIC_API_KEY": "{key}"},
-            ),
+            make=_sdk("x-api-key", "{secret:api_key}"),
+            tool="claude CLI",
+            env={"ANTHROPIC_BASE_URL": "{url}", "ANTHROPIC_API_KEY": "{key}"},
+            example='claude -p "say hi"',
+            exec_example=("claude", "-p", "say hi"),
         ),
         Recipe(
             key="github",
@@ -206,14 +222,39 @@ RECIPES: dict[str, Recipe] = {
                     "https://github.com/settings/personal-access-tokens",
                 ),
             ),
-            make=_sdk(
-                "Authorization",
-                "Bearer {secret:token}",
-                {"GITHUB_API_URL": "{url}", "GITHUB_TOKEN": "{key}"},
-            ),
+            make=_github,
+            tool="gh CLI",
+            # gh ignores GITHUB_API_URL, but `gh api` takes a whole URL, and sends this token to it
+            env={
+                "GITHUB_API_URL": "{url}",
+                "GITHUB_TOKEN": "{key}",
+                "GH_ENTERPRISE_TOKEN": "{key}",
+            },
+            # The rest of gh works with prehole as its HTTP proxy, talking to github.localhost.
+            # GH_TOKEN beats a token the person already has.
+            exec_env={"HTTP_PROXY": "{url}", "GH_HOST": "github.localhost", "GH_TOKEN": "{key}"},
+            example='gh api "$GITHUB_API_URL/user"',
+            exec_example=("gh", "repo", "view", "cli/cli"),
         ),
     )
 }
+
+
+def client_templates(profile: Profile) -> tuple[dict[str, str], dict[str, str]]:
+    """A profile's tool variables and exec-only ones, placeholders not yet filled in."""
+    recipe = RECIPES.get(profile.recipe)
+    env = {**(recipe.env if recipe else {}), **profile.client.env}
+    # what the person says about a name in `env` also settles it for exec
+    exec_env = {
+        name: value
+        for name, value in (recipe.exec_env if recipe else {}).items()
+        if name not in profile.client.env
+    }
+    exec_env.update(profile.client.exec_env)
+    return (
+        {name: value for name, value in env.items() if value},
+        {name: value for name, value in exec_env.items() if value},
+    )
 
 
 def suggest(url: str) -> str:
@@ -231,3 +272,53 @@ def suggest(url: str) -> str:
     if host in known:
         return known[host]
     return "prefect" if "prefect" in host else "custom"
+
+
+def kept_from(profile: Profile, program: str) -> tuple[set[str], set[str]]:
+    """For `prehole exec`: exec variables not to set for this program, and ones to take away.
+
+    What a recipe's own tool needs, such as HTTP_PROXY, would break other programs. A credential
+    of the person's own must not take the place of a local one that is not set.
+    """
+    mine = {**profile.client.env, **profile.client.exec_env}
+    away = {name for name, value in mine.items() if not value}
+    recipe = RECIPES.get(profile.recipe)
+    if recipe is None or not recipe.exec_env:
+        return set(), away
+    word = re.split(r"[/\\]", program)[-1].lower()
+    if word.removesuffix(".exe") == recipe.exec_example[0]:
+        return set(), away
+    skipped = {name for name in recipe.exec_env if name not in profile.client.exec_env}
+    secret = {n for n in skipped if re.search(r"\{(key|password)\}", recipe.exec_env[n])}
+    return skipped, away | (secret - mine.keys())
+
+
+def needed_sign_in(profile: Profile) -> tuple[str, str] | None:
+    """The local sign-in the recipe's variables need and the profile does not ask for.
+
+    As (mode, key header); None when they work as things are.
+    """
+    recipe = RECIPES.get(profile.recipe)
+    mode, header = profile.local_auth.mode, profile.local_auth.header
+    if recipe is None or mode == "none":  # a proxy that asks for nothing takes anything
+        return None
+    env, exec_env = client_templates(profile)
+    used = " ".join({**exec_env, **env}.get(name, "") for name in (*recipe.env, *recipe.exec_env))
+    if "{key}" in used:
+        made = recipe.make(profile.url, "X-API-Key") if recipe.make else {}
+        # a tool sends its key in one header only: the one the recipe asks for it in
+        wanted = made["local_auth"].header if "local_auth" in made else header
+        if mode != "header" or header.lower() != wanted.lower():
+            return "header", wanted
+    elif ("{user}" in used or "{password}" in used) and mode != "basic":
+        return "basic", header
+    return None
+
+
+def missing_reads(profile: Profile) -> list[str]:
+    """Reads the recipe lets by in read-only mode, and this perhaps older profile does not."""
+    recipe = RECIPES.get(profile.recipe)
+    if recipe is None or recipe.make is None:
+        return []
+    policy = recipe.make(profile.url, "X-API-Key").get("policy", Policy())
+    return [rule for rule in policy.read_only_allow if rule not in profile.policy.read_only_allow]
