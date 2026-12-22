@@ -9,7 +9,8 @@ prehole
 One idea runs through it: a request falls down a hole. You start at the surface, where every proxy
 is a card. ++enter++ digs deeper: into one proxy, one request, then its bytes. ++esc++ climbs back
 up. The top right corner says how deep you are: click it, or press ++w++, for a map of the levels. A click on a name
-in the top left climbs there.
+in the top left climbs there. What you typed is saved on the way up, and prehole asks first
+if it cannot be.
 
 ![A map of the levels](../assets/shots/where.png)
 
@@ -53,7 +54,7 @@ refused
 
 ++h++ opens an earlier day from the logs. The table works the same way there.
 
-++shift+x++ deletes every log of this proxy and starts its counters again. It says how much goes, and asks.
+++shift+x++, or a click on *clear*, deletes every log of this proxy and starts its counters again. It says how much goes, and asks.
 
 ## Connect
 
