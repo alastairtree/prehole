@@ -20,6 +20,7 @@ from pathlib import Path
 
 os.environ["PREHOLE_HOME"] = tempfile.mkdtemp(prefix="prehole-shoot-")
 os.environ["NO_PROXY"] = "*"
+os.environ.setdefault("TEXTUAL_COLOR_SYSTEM", "truecolor")  # whatever this terminal has
 
 import aiohttp
 from aiohttp import web

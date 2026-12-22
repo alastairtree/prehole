@@ -259,13 +259,13 @@ class TrafficLog:
         path = self._path(day, "har")
         value = har.entry(exchange)
         line = har.dumps(value)
-        if len(line) + len(har.HEAD) + len(har.TAIL) > limit:
+        if len(line) + len(har.head()) + len(har.TAIL) > limit:
             line = har.dumps(_without_bodies(value))
         with _file_lock(path):
             har.repair(path)
             size = _size(path)
             if size and size + len(line) + 2 > limit:
-                _trim(path, size, limit - len(line) - 2 - len(har.HEAD), head=har.HEAD + b"\n")
+                _trim(path, size, limit - len(line) - 2 - len(har.head()), head=har.head() + b"\n")
             har.append_line(path, line)
 
 

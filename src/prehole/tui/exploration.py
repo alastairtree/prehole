@@ -1,4 +1,7 @@
-"""Field notes: a small find for each thing worth knowing. The tour, for people who skip tours."""
+"""The prehole exploration guide: a small find for each thing worth knowing.
+
+The tour, for people who skip tours.
+"""
 
 from __future__ import annotations
 
@@ -26,7 +29,9 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class Note:
+class Find:
+    """One thing worth knowing."""
+
     key: str
     glyph: str
     name: str
@@ -34,27 +39,27 @@ class Note:
     what: str  # after: what it is for
 
 
-NOTES = (
-    Note("dig", "❖", "first dig", "go into a hole", "enter on a proxy shows what goes through"),
-    Note("inspect", "◈", "core sample", "open one request", "headers, body and timing of a call"),
-    Note("bedrock", "▣", "bedrock", "go as deep as it goes", "b shows the bytes themselves"),
-    Note("filter", "⌖", "sieve", "narrow the traffic", "/ takes words: post 5xx refused"),
-    Note("history", "❉", "strata", "look at an earlier day", "h reads traffic back from the logs"),
-    Note(
+FINDS = (
+    Find("dig", "❖", "first dig", "go into a hole", "enter on a proxy shows what goes through"),
+    Find("inspect", "◈", "core sample", "open one request", "headers, body and timing of a call"),
+    Find("bedrock", "▣", "bedrock", "go as deep as it goes", "b shows the bytes themselves"),
+    Find("filter", "⌖", "sieve", "narrow the traffic", "/ takes words: post 5xx refused"),
+    Find("history", "❉", "strata", "look at an earlier day", "h reads traffic back from the logs"),
+    Find(
         "rule-from-request",
         "✤",
         "new fence",
         "make a rule from a request",
         "a allows calls like this one, x refuses them",
     ),
-    Note("try-rule", "◬", "dowsing rod", "test a rule first", "type a call, see the verdict"),
-    Note("read-only", "⊘", "look, don't dig", "take away writing", "r lets only reads through"),
-    Note("share", "✧", "spare map", "give a friend the way in", "s shares a profile, no secrets"),
-    Note("duplicate", "◍", "twin shaft", "make a second one", "d copies a proxy, to try things"),
-    Note("send-again", "✦", "echo", "send one again", "p repeats a request you are reading"),
-    Note("motion", "❂", "still air", "make it all hold still", "m stops motion, and starts it"),
+    Find("try-rule", "◬", "dowsing rod", "test a rule first", "type a call, see the verdict"),
+    Find("read-only", "⊘", "look, don't dig", "take away writing", "r lets only reads through"),
+    Find("share", "✧", "spare map", "give a friend the way in", "s shares a profile, no secrets"),
+    Find("duplicate", "◍", "twin shaft", "make a second one", "d copies a proxy, to try things"),
+    Find("send-again", "✦", "echo", "send one again", "p repeats a request you are reading"),
+    Find("motion", "❂", "still air", "make it all hold still", "m stops motion, and starts it"),
 )
-_BY_KEY = {note.key: note for note in NOTES}
+_BY_KEY = {new.key: new for new in FINDS}
 
 
 def _file(home: Home) -> Path:
@@ -70,11 +75,11 @@ def found(home: Home) -> set[str]:
         return set()
 
 
-def find(home: Home, key: str) -> Note | None:
-    """Keep a find. Returns the note the first time only."""
+def find(home: Home, key: str) -> Find | None:
+    """Keep a find. Returns it the first time only."""
     have = found(home)
-    note = _BY_KEY.get(key)
-    if note is None or key in have:
+    new = _BY_KEY.get(key)
+    if new is None or key in have:
         return None
     # not being able to remember a find is nobody's problem
     with contextlib.suppress(OSError):
@@ -82,16 +87,16 @@ def find(home: Home, key: str) -> Note | None:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
             json.dump(sorted(have | {key}), file)
         os.replace(temp, _file(home))  # noqa: PTH105
-        return note
+        return new
     return None
 
 
-class FieldNotes(ModalScreen[None]):
+class ExplorationGuide(ModalScreen[None]):
     """What has been dug up, and hints at what has not."""
 
     DEFAULT_CSS = f"""
-    FieldNotes {{ align: center middle; background: {style.BG} 70%; }}
-    FieldNotes VerticalScroll {{
+    ExplorationGuide {{ align: center middle; background: {style.BG} 70%; }}
+    ExplorationGuide VerticalScroll {{
         width: 78; max-width: 96%; height: auto; max-height: 92%;
         background: {style.PANEL}; border: round {style.AMBER}; padding: 1 2;
         border-title-color: {style.TEXT}; border-title-style: bold;
@@ -106,18 +111,18 @@ class FieldNotes(ModalScreen[None]):
         table.add_column(width=1, no_wrap=True)
         table.add_column(width=15, no_wrap=True)
         table.add_column(ratio=1)
-        for note in NOTES:
-            if note.key in have:
+        for new in FINDS:
+            if new.key in have:
                 table.add_row(
-                    Text(note.glyph, style.AMBER),
-                    Text(note.name, f"bold {style.TEXT}"),
-                    Text(note.what, style.MUTED),
+                    Text(new.glyph, style.AMBER),
+                    Text(new.name, f"bold {style.TEXT}"),
+                    Text(new.what, style.MUTED),
                 )
             else:
                 table.add_row(
-                    Text("·", style.MUTED), Text("· · ·", style.MUTED), Text(note.hint, style.MUTED)
+                    Text("·", style.MUTED), Text("· · ·", style.MUTED), Text(new.hint, style.MUTED)
                 )
         box = VerticalScroll(Static(table))
-        box.border_title = " field notes "
-        box.border_subtitle = f" {len(have)} of {len(NOTES)} · esc closes "
+        box.border_title = " prehole exploration guide "
+        box.border_subtitle = f" {len(have)} of {len(FINDS)} · esc closes "
         yield box

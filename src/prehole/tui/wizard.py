@@ -39,7 +39,7 @@ GAP = "    "
 STEPS = ("what", "where", "key", "leash", "open")
 # the hole widens and the words change as you get further down
 DEPTHS = (
-    (24, 12, "at the surface"),
+    (24, 12, "breaking ground"),
     (27, 13, "a little way down"),
     (30, 15, "past the topsoil"),
     (33, 16, "in the clay"),
