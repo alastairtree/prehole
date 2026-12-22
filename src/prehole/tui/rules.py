@@ -19,6 +19,7 @@ from prehole.engine.policy import METHODS, BadPath, PolicyEngine, Rule
 from prehole.profile import Policy, Profile
 from prehole.recipes import RECIPES, missing_reads
 from prehole.store import StoreError
+from prehole.tui.stops import ARROWS, Lines
 from prehole.tui.toggle import Toggle
 from prehole.tui.traffic import clean
 
@@ -79,11 +80,12 @@ def verdict(policy: Policy, line: str) -> Text:
     return out.append(f"   {clean(why)}", style.MUTED)
 
 
-class RulesTab(Vertical):
+class RulesTab(Vertical, can_focus=True):
     """Edits are saved as you leave a box; a rule that cannot work is said in place."""
 
     DEFAULT_CSS = f"""
     RulesTab {{ padding: 0 1; height: 1fr; }}
+    RulesTab:focus {{ background-tint: 0%; }}
     RulesTab #read-only-row {{ height: 1; margin-bottom: 1; }}
     RulesTab #try {{ margin-top: 1; }}
     Dig.short RulesTab #try {{ margin-top: 0; }}
@@ -111,14 +113,17 @@ class RulesTab(Vertical):
     """
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+s", "save", "save the rules"),
+        Binding("r", "read_only", "read-only on or off"),
         Binding("t", "try_it", "try a request"),
+        Binding("enter", "screen.step(1)", "into the page", show=False),
+        *ARROWS,
         Binding("plus", "add_missing", "add what the recipe lets by"),
     ]
     KEYS: ClassVar[Keys] = [
-        ("space", "read-only"),
-        ("tab", "lists"),
+        ("←→", "tabs"),
+        ("↑↓", "lists"),
+        ("r", "read-only"),
         ("t", "try it"),
-        ("1", "traffic"),
         ("escape", "up"),
     ]
     EDIT_KEYS: ClassVar[Keys] = [
@@ -139,7 +144,7 @@ class RulesTab(Vertical):
         return cast("PreholeApp", self.app)
 
     def primary(self) -> Widget:
-        return next(iter(self.query(Toggle)), self)
+        return self
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="read-only-row"):
@@ -147,7 +152,7 @@ class RulesTab(Vertical):
             yield Static(id="read-only-words")
         with Horizontal(id="lists"):
             for name, title, hint in LISTS:
-                box = TextArea(id=name, soft_wrap=False, tab_behavior="focus")
+                box = Lines(id=name, soft_wrap=False, tab_behavior="focus")
                 box.border_title = f" {title} "
                 box.border_subtitle = f" {hint} "
                 box.__dict__["KEYS"] = self.EDIT_KEYS
@@ -219,6 +224,10 @@ class RulesTab(Vertical):
         await self.prehole.supervisor.refresh()
         self.refresh_view()
         self.notify("rules saved", timeout=2)
+
+    def action_read_only(self) -> None:
+        for toggle in self.query(Toggle):
+            toggle.action_flip()
 
     def _dirty(self, name: str) -> bool:
         return rules_in(self.query_one(f"#{name}", TextArea).text) != self._loaded.get(name)

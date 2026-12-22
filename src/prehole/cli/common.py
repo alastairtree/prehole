@@ -71,8 +71,9 @@ def expected() -> tuple[type[BaseException], ...]:
     from prehole.auth.discovery import AuthError
     from prehole.store import StoreError
     from prehole.tls import TlsError
+    from prehole.tunnel import TunnelError
 
-    return (CliError, StoreError, AuthError, SignInRequired, TlsError, OSError)
+    return (CliError, StoreError, AuthError, SignInRequired, TlsError, TunnelError, OSError)
 
 
 class Group(TyperGroup):
@@ -199,6 +200,13 @@ def running(home: Home, slug: str) -> tuple[int, str] | None:
             return pid, url
     except OSError:
         return None
+
+
+def via_host(via: str) -> str:
+    """The far machine's name, for a short mention."""
+    from prehole.via import parse_via
+
+    return parse_via(via).host
 
 
 def shown_headers(headers: dict[str, str]) -> dict[str, str]:

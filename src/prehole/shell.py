@@ -29,7 +29,7 @@ def current(environ: Mapping[str, str] = os.environ, system: str = os.name) -> S
     name = re.split(r"[/\\]", environ.get("SHELL", ""))[-1].removesuffix(".exe")
     if name in (Shell.bash, Shell.zsh, Shell.fish):
         return Shell(name)
-    return Shell.powershell if system == "nt" else Shell.bash
+    return Shell.powershell if system == "nt" or name == "pwsh" else Shell.bash
 
 
 def _spelled_out(char: str) -> bool:

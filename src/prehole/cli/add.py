@@ -20,10 +20,11 @@ from prehole.cli.common import (
     open_store,
     printable,
     styled,
+    via_host,
 )
 
 if TYPE_CHECKING:
-    from prehole.profile import Profile
+    from prehole.profile import Profile, Tunnel
     from prehole.recipes import Recipe
 
 
@@ -105,6 +106,16 @@ def add(
         int | None, typer.Option("--login-port", min=0, max=65535, help="Sign-in callback.")
     ] = None,
     no_probe: Annotated[bool, typer.Option("--no-probe", help="Do not contact the API.")] = False,
+    via: Annotated[
+        str | None,
+        typer.Option("--via", help="Send from there: user@host, or a whole ssh command."),
+    ] = None,
+    key_file: Annotated[
+        str | None, typer.Option("--key-file", help="A private key for --via.")
+    ] = None,
+    jump: Annotated[
+        str | None, typer.Option("--jump", help="Machines to go through first, like ssh -J.")
+    ] = None,
     yes: Yes = False,
 ) -> None:
     """Add a proxy."""
@@ -116,6 +127,7 @@ def add(
     if recipe and recipe not in RECIPES:
         raise CliError(f"there is no recipe {recipe!r}: {', '.join(RECIPES)}")
     extra_headers = _headers(header or [])
+    tunnel = _tunnel(via, key_file, jump)
     _check_rules([*(allow or []), *(deny or [])])
     if not recipe:
         if url:
@@ -137,8 +149,9 @@ def add(
         name = typer.prompt("Name", default=urlsplit(url).hostname or recipe)
 
     probed_issuer = ""
+    kept: dict[str, str] = {}  # passwords for the tunnel that are to be remembered
     if not no_probe:
-        insecure, probed_issuer, found = have_a_look(url, insecure, ask)
+        insecure, probed_issuer, found = have_a_look(url, insecure, ask, tunnel, kept)
         claimed = bearer or basic or api_key_header or oidc_issuer or extra_headers
         if found in ("bearer", "basic") and recipe == "custom" and not claimed:
             what = "a bearer token" if found == "bearer" else "a username and password"
@@ -164,6 +177,8 @@ def add(
             raise CliError(f"the {recipe} recipe needs --oidc-issuer URL (none was found)")
         issuer = typer.prompt("Identity provider (issuer URL)")
 
+    if issuer and chosen.key == "custom":  # so that what is said next is about signing in
+        chosen = RECIPES["oidc"]
     profile = _build(chosen, url, issuer, client_id, scope, login_port, api_key_header or "")
     try:
         _apply(
@@ -181,9 +196,24 @@ def add(
             https=https,
             port=port,
         )
+        if tunnel:
+            profile.tunnel = tunnel
     except ValueError as error:
         raise CliError(_first(error)) from None
-    _save(profile, chosen, port, secret_stdin, ask)
+    _save(profile, chosen, port, secret_stdin, ask, kept)
+
+
+def _tunnel(via: str | None, key_file: str | None, jump: str | None) -> Tunnel | None:
+    if not via:
+        if key_file or jump:
+            raise CliError("--key-file and --jump need --via")
+        return None
+    from prehole.tunnel.command import parse_where
+
+    try:
+        return parse_where(via, key_file=key_file or "", jump=jump or "")
+    except ValueError as error:
+        raise CliError(f"--via: {error}") from None
 
 
 def _first(error: ValueError) -> str:
@@ -269,18 +299,26 @@ def _apply(
         profile.listen.port = port
 
 
-def _save(profile: Profile, recipe: Recipe, port: int | None, stdin: bool, ask: bool) -> None:
+def _save(
+    profile: Profile,
+    recipe: Recipe,
+    port: int | None,
+    stdin: bool,
+    ask: bool,
+    kept: dict[str, str],
+) -> None:
     from prehole.secrets import Secrets
     from prehole.store import missing_secrets
 
     values = ask_secrets(profile, recipe, stdin, ask)
     store = open_store()
     secrets = Secrets.generate()
-    secrets.values = values
+    secrets.values = {**kept, **values}
     slug = store.create(profile, secrets, assign_port=port is None)
     saved = store.load(slug)
     where = local_url(saved) or "any free port"
-    emit(styled("Added ", (slug, style.AMBER), f"  {where} → ", printable(saved.url)))
+    far = f"  via {printable(via_host(saved.tunnel.via))}" if saved.tunnel.via else ""
+    emit(styled("Added ", (slug, style.AMBER), f"  {where} → ", printable(saved.url), far))
     steps = []
     missing = missing_secrets(saved, store.secrets(slug))
     steps += [f"prehole secret {slug} {key}" for key in missing]

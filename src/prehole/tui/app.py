@@ -9,10 +9,12 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Sequence
 from importlib import import_module
-from typing import ClassVar
+from typing import Any, ClassVar
 
+from textual import events
 from textual import timer as textual_timer
 from textual.app import App
 from textual.await_complete import AwaitComplete
@@ -20,6 +22,7 @@ from textual.filter import LineFilter
 from textual.message_pump import MessagePump
 from textual.screen import Screen
 from textual.theme import Theme
+from textual.widgets import Input, TextArea
 
 from prehole import DOCS_URL, style
 from prehole.engine.events import Event, EventKind
@@ -28,6 +31,7 @@ from prehole.store import Store
 from prehole.tui.base import DepthScreen, every
 from prehole.tui.commands import ProxyCommands
 from prehole.tui.traffic import clean
+from prehole.tui.tunnel import Ask, Asker
 from prehole.tui.xterm import DarkGreys
 
 THEME = Theme(
@@ -135,6 +139,8 @@ class PreholeApp(App[None]):
         self._asking: Screen | None = None
         self._greys = DarkGreys()
         self._climbing = False
+        self.typed_at = 0.0  # when a field was last typed in, and not yet left with enter or tab
+        self.asker = Asker(self)
         self.register_theme(THEME)
 
     def get_line_filters(self) -> Sequence[LineFilter]:
@@ -150,11 +156,13 @@ class PreholeApp(App[None]):
     async def on_mount(self) -> None:
         self.theme = "prehole"
         self.supervisor.bus.subscribe(self._waiting.append)
+        self.supervisor.tunnels.asker = self.asker  # before any tunnel starts
         await self.supervisor.start()
         every(self, 1 / self.FPS, self._deliver)
         from prehole.tui.surface import Surface
 
         await self.push_screen(Surface())
+        self.asker.ready.set()
         # after the first frame is on its way to the terminal, which importing would hold up
         self.set_timer(0.2, self._settle)
 
@@ -278,6 +286,24 @@ class PreholeApp(App[None]):
 
     # -- navigation -----------------------------------------------------------------------------
 
+    async def on_event(self, event: events.Event) -> None:
+        # a question must not take the keyboard from someone in the middle of typing
+        if (
+            isinstance(event, events.Key | events.Paste)
+            and not event.is_forwarded
+            and isinstance(self.focused, Input | TextArea)
+        ):
+            done = isinstance(event, events.Key) and event.key in ("enter", "tab", "escape")
+            self.typed_at = 0.0 if done else time.monotonic()
+        await super().on_event(event)
+
+    def push_screen(self, screen: Any, *args: Any, **kwargs: Any) -> Any:
+        """Open a screen. Going elsewhere from a tunnel's question answers it "not now"."""
+        # a question under another screen could not be seen, answered or taken away
+        if self.screen_stack and isinstance(self.screen, Ask) and screen is not self.screen:
+            self.screen.dismiss(None)
+        return super().push_screen(screen, *args, **kwargs)
+
     def pop_screen(self) -> AwaitComplete:
         """Take the top screen away; a dialog that is still asking is answered with no."""
         screen = self.screen
@@ -343,7 +369,9 @@ class PreholeApp(App[None]):
         else:
             self.copy_to_clipboard(url)
             title = "no browser here, so copied"
-        self.notify(url, title=title, timeout=8, markup=False)
+        # It wraps. Without the scheme no terminal takes a row of it for the whole address, and
+        # each row is a link to all of it where the terminal knows links.
+        self.notify(f'[link="{url}"]{url.partition("://")[2]}[/link]', title=title, timeout=8)
 
     def dig(self, slug: str, tab: str = "traffic") -> None:
         from prehole.tui.dig import Dig

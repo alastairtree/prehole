@@ -31,6 +31,9 @@ from prehole.tui.base import DepthScreen, Keys
 from prehole.tui.dialogs import AskSecrets, ImportProfile
 from prehole.tui.hole import Hole
 from prehole.tui.traffic import clean
+from prehole.tui.tunnel import PasteInput, Reach, far, line, socks, through
+from prehole.tunnel import TunnelState, TunnelStatus
+from prehole.tunnel.command import parse_where
 
 PROBE_DELAY = 0.5
 WIDE = 110  # columns: the hole (42) and the questions (68) side by side
@@ -178,7 +181,8 @@ Wizard OptionList > .option-list--option-highlighted {{
     background: {style.RIM}; color: {style.TEXT}; text-style: none;
 }}
 Wizard OptionList > .option-list--separator {{ color: {style.RIM}; }}
-Wizard #probe {{ height: 1; margin-top: 1; padding: 0 1; }}
+Wizard #probe {{ height: auto; min-height: 1; margin-top: 1; padding: 0 1; }}
+Wizard Input#via.offered {{ border: round {style.GOLD}; border-title-color: {style.GOLD}; }}
 Wizard #trust-row {{ height: 1; margin-top: 1; padding: 0 1; }}
 Wizard #trust-row Static {{ width: 1fr; }}
 Wizard Switch {{ border: none; height: 1; padding: 0; margin-right: 2; background: {style.RIM}; }}
@@ -223,6 +227,17 @@ class Wizard(DepthScreen):
         self._named_for = ""
         self._creating = False
         self.step_keys: Keys = []
+        self._reach: Reach | None = None
+        self._via = ""  # what the box held when it was last taken up
+        self._via_bad = ""  # why that could not be
+        self._stuck = False  # the tunnel did not open, the last time it was tried
+        self._again = False  # enter was pressed: the next knock is a person's wish
+
+    @property
+    def reach(self) -> Reach:
+        if self._reach is None:
+            self._reach = Reach(self.prehole)
+        return self._reach
 
     @property
     def crumb(self) -> str:
@@ -249,6 +264,11 @@ class Wizard(DepthScreen):
                     yield OptionList(id="recipes")
                 with Vertical(id="step-1", classes="step"):
                     yield Input(id="address", select_on_focus=False)
+                    yield PasteInput(
+                        placeholder="this machine · or me@server, or an ssh command",
+                        id="via",
+                        select_on_focus=False,
+                    )
                     yield Static(id="probe")
                     with Horizontal(id="trust-row"):
                         yield Switch(id="trust", animate=False)
@@ -271,6 +291,7 @@ class Wizard(DepthScreen):
     def on_mount(self) -> None:
         self.query_one("#recipes", OptionList).can_focus = False
         self.query_one("#address", Input).border_title = "address"
+        self.query_one("#via", Input).border_title = "reached from (optional)"
         self.query_one("#name", Input).border_title = "name"
         self.query_one("#port", Input).border_title = "local port"
         self.query_one("#auth").border_title = "tools sign in to it with"
@@ -387,6 +408,16 @@ class Wizard(DepthScreen):
                     "Someone could be in between. If you are sure of this server, space trusts it. "
                     "Or tab back to the address, and enter goes on without."
                 )
+            elif self.result and not self.result.reachable and not self.reach.settings:
+                hint = "Only another machine can reach it? tab, and name it: me@server."
+            elif self._stuck:
+                hint = "Put that right, then enter in “reached from” tries again."
+            elif self.reach.settings:
+                via = self.reach.settings.via
+                if socks(via):
+                    hint = f"Requests go {through(via)}."
+                else:
+                    hint = f"Requests leave from {clean(far(via))}: localhost means that machine."
             return "Where is it?", recipe.title, Text(hint)
         if self.step == 2:
             return self._key_words()
@@ -405,7 +436,11 @@ class Wizard(DepthScreen):
         elif self._default_mode() == "header" != mode:
             said = f"{self.recipe.title}'s own tools need the header key"
         leash = LEASHES[self.leash][0] if self.leash != 2 else "rules to come"
-        return "Ready to open it?", f"{self.url}  ·  {leash}", Text(f"{said}.")
+        where = self.url
+        if self.reach.settings:
+            via = self.reach.settings.via
+            where += f"  {through(via)}" if socks(via) else f"  via {far(via)}"
+        return "Ready to open it?", f"{where}  ·  {leash}", Text(f"{said}.")
 
     def _default_mode(self) -> str:
         """How tools sign in to this hole unless someone says otherwise."""
@@ -465,7 +500,7 @@ class Wizard(DepthScreen):
         address = self.query_one("#address", Input)
         address.placeholder = self.recipe.url_hint
         self.query_one("#trust-row").display = self._bad_cert
-        self._keys(("enter", "next"), ("escape", "back"))
+        self._keys(("enter", "next"), ("tab", "from elsewhere?"), ("escape", "back"))
         address.focus()
 
     def _enter_key(self) -> None:
@@ -497,7 +532,11 @@ class Wizard(DepthScreen):
         if self._named_for != f"{self.recipe.key} {self.url}":
             self._named_for = f"{self.recipe.key} {self.url}"
             fixed = self.recipe.url and self.url == self.recipe.url
-            name.value = self.recipe.title if fixed else urlsplit(self.url).hostname or "backend"
+            host = urlsplit(self.url).hostname or "backend"
+            via = self.reach.settings.via if self.reach.settings else ""
+            if via and not socks(via) and is_loopback(host):  # "localhost" says nothing
+                host = far(via)
+            name.value = self.recipe.title if fixed else host
             self.query_one("#auth", Choice).pick(self._default_mode())
         if not port.value:
             port.value = str(self.prehole.store.free_port())
@@ -626,9 +665,72 @@ class Wizard(DepthScreen):
     def _forget_probe(self) -> None:
         self.workers.cancel_group(self, "probe")
         self._probed, self.result, self._probing, self._bad_cert = None, None, False, False
+        self._stuck = False
         self.query_one("#trust", Switch).value = False
         self.query_one("#trust-row").display = False
         self.query_one("#probe", Static).update("")
+        self.query_one("#via").remove_class("offered")
+
+    # where it is reached from: taken up on enter or on leaving the box, never while typing,
+    # which would knock on half-typed machines
+
+    async def _take_via(self) -> bool:
+        """Make the box's text the way out; False, with the reason shown, if it is not one."""
+        text = self.query_one("#via", Input).value.strip()
+        if text != self._via:
+            self._via, self._via_bad = text, ""
+            try:
+                settings = parse_where(text) if text else None
+            except ValueError as error:
+                settings, self._via_bad = None, str(error)
+            self._forget_probe()
+            await self.reach.use(settings)
+        if self._via_bad:
+            self.query_one("#probe", Static).update(
+                Text.assemble((f"{style.FAILED} ", style.ROSE), clean(self._via_bad))
+            )
+        return not self._via_bad
+
+    @on(Input.Submitted, "#via")
+    async def _via_given(self) -> None:
+        if not await self._take_via():
+            return
+        url = self._address()
+        if not url:
+            self.query_one("#address", Input).focus()
+        elif self._probed and self.result and self.result.reachable:
+            self.url = url
+            self._show(2 if self._kind() else 3)
+        else:
+            self.url, self._probed = url, None  # another go, if the last one failed
+            self._again = True
+            self._start_probe()
+        self._paint()
+
+    @on(Input.Blurred, "#via")
+    async def _via_left(self) -> None:
+        if self.step == 1 and await self._take_via():
+            self._start_probe()
+            self._paint()
+
+    def _progress(self, status: TunnelStatus) -> None:
+        if not self.query("#probe"):
+            return
+        if self._probing and status.state is TunnelState.CONNECTING:
+            self.query_one("#probe", Static).update(line(status))
+        elif self._stuck and status.state is TunnelState.OPEN:
+            self.call_later(self._knock_again)  # it got there by itself
+        elif self._stuck and status.state in (TunnelState.BROKEN, TunnelState.NEEDS_YOU):
+            self.query_one("#probe", Static).update(line(status, key=False))
+
+    def _knock_again(self) -> None:
+        if self._stuck:
+            self._probed = None
+            self._start_probe()
+
+    async def on_unmount(self) -> None:
+        if self._reach is not None:
+            await self._reach.release()
 
     @on(Switch.Changed, "#trust")
     def _trust_changed(self) -> None:
@@ -653,18 +755,46 @@ class Wizard(DepthScreen):
         if key == self._probed:
             return
         self._probed, self._probing, self.result = key, True, None
-        self.query_one("#probe", Static).update(Text("◌ knocking…", style.MUTED))
+        self._stuck = False
+        said = "◌ knocking…"
+        if self.reach.settings:
+            via = self.reach.settings.via
+            said = f"◌ connecting {through(via)}…"
+        self.query_one("#probe", Static).update(Text(clean(said), style.MUTED))
         self._knock(url, key[1])
 
     @work(exclusive=True, group="probe", exit_on_error=False)
     async def _knock(self, url: str, trusted: bool) -> None:
-        result = await probe(url, Backend(verify_tls=not trusted))
+        backend = Backend(verify_tls=not trusted)
+        status = None
+        if self.reach.settings:
+            again, self._again = self._again, False
+            status = await self.reach.open(backend.connect_timeout, self._progress, again=again)
+        if status and status.state is not TunnelState.OPEN:
+            self.result, self._probing = None, False
+            self._probed = None  # so that enter tries the tunnel again
+            self._stuck = True
+            self.query_one("#probe", Static).update(line(status, key=False))
+            self.query_one(Hole).drop(style.ROSE, refused=True)
+            self._paint()
+            return
+        if status:
+            said = f"◌ knocking {through(status.via)}…"
+            self.query_one("#probe", Static).update(Text(said, style.MUTED))
+        result = await probe(url, backend, self.reach.lease)
         self.result, self._probing = result, False
         self._bad_cert = self._bad_cert or result.tls_error
-        line = found_line(result)
+        found = found_line(result)
         if result.tls_error:
-            line = Text.assemble(("! ", style.GOLD), "its certificate is not trusted here")
-        self.query_one("#probe", Static).update(line)
+            found = Text.assemble(("! ", style.GOLD), "its certificate is not trusted here")
+        elif status and result.reachable:
+            found.append(f" · {through(status.via)}", style.MUTED)
+        elif status:  # the far end's own words, not "nothing answers"
+            problem = result.detail.partition(": ")[2] or result.detail
+            found = Text.assemble((f"{style.FAILED} ", style.ROSE), clean(problem))
+        self.query_one("#probe", Static).update(found)
+        via = self.query_one("#via")
+        via.set_class(not result.reachable and not self.reach.settings, "offered")
         self.query_one("#trust-row").display = self._bad_cert
         if trusted and self.query_one("#trust", Switch).has_focus:
             self.query_one("#address", Input).focus()  # so that enter goes on
@@ -678,7 +808,10 @@ class Wizard(DepthScreen):
             self._paint()
 
     @on(Input.Submitted, "#address")
-    def _addressed(self) -> None:
+    async def _addressed(self) -> None:
+        if not await self._take_via():
+            self.query_one("#via", Input).focus()
+            return
         url = self._address()
         if not url:
             self.query_one("#probe", Static).update(
@@ -687,6 +820,7 @@ class Wizard(DepthScreen):
             return
         if url != self.url:
             self.url = url
+        self._again = self._stuck
         self._start_probe()
         if self._bad_cert and not self.trusted and url != self._warned:
             self._warned = url  # once: going on without it is a choice too
@@ -830,6 +964,7 @@ class Wizard(DepthScreen):
             self._creating = False
             return
         await app.supervisor.refresh()
+        await self.reach.release()  # the proxy has its own hold on the tunnel now
         tab = "rules" if self.leash == 2 else "connect"
         app.pop_screen()
         app.dig(slug, tab)
@@ -877,4 +1012,7 @@ class Wizard(DepthScreen):
         profile.policy = profile.policy.model_copy(update={"read_only": self.leash == 1})
         if self.trusted and self._bad_cert:
             profile.backend = profile.backend.model_copy(update={"verify_tls": False})
+        if self.reach.settings:
+            profile.tunnel = self.reach.settings
+            secrets.values = {**secrets.values, **self.reach.secrets}
         return profile, secrets

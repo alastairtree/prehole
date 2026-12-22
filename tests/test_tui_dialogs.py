@@ -19,7 +19,9 @@ from prehole.secrets import Secrets
 from prehole.store import Store
 from prehole.tui.app import PreholeApp
 from prehole.tui.dialogs import AskSecrets, Confirm, ImportProfile, Info, SignIn
+from prehole.tui.tunnel import Ask
 from prehole.tui.where import WhereAmI
+from prehole.tunnel import Kind, Question
 
 SIZE = (120, 36)
 
@@ -218,7 +220,10 @@ async def test_sign_in_copies_the_address_nothing_could_open(store, idp, monkeyp
             assert asyncio.get_running_loop().time() < deadline, "timed out"
             await pilot.pause(0.05)
         assert "copied" in text(app, "#status")
-        assert app.clipboard.startswith(text(app, "#address")[:40])
+        shown = text(app, "#address")
+        assert shown[:40] in app.clipboard and "://" not in shown[:40]
+        spans = app.screen.query_one("#address", Static).render_line(0)
+        assert {s.style.link for s in spans if s.text.strip()} == {app.clipboard}
         await pilot.press("escape")
 
 
@@ -259,7 +264,9 @@ async def test_dialogs_draw_outside_text_harmlessly(store):
         assert "[/red]" in shown[-1]
 
 
-@pytest.mark.parametrize("name", ["Confirm", "SignIn", "AskSecrets", "ImportProfile", "WhereAmI"])
+@pytest.mark.parametrize(
+    "name", ["Confirm", "SignIn", "AskSecrets", "ImportProfile", "WhereAmI", "Ask"]
+)
 @pytest.mark.parametrize("turns", range(4))
 @pytest.mark.parametrize("how", ["pop", "quit", "exit"])
 async def test_a_dialog_can_be_taken_away_while_it_opens(store, name, turns, how):
@@ -270,6 +277,7 @@ async def test_a_dialog_can_be_taken_away_while_it_opens(store, name, turns, how
         "AskSecrets": lambda: AskSecrets("a", ["key"]),
         "ImportProfile": ImportProfile,
         "WhereAmI": WhereAmI,
+        "Ask": lambda: Ask(Question(Kind.PASSWORD, "me@server", "Password of me@server"), "a"),
     }[name]()
     async with running(store) as (app, pilot):
         surface = app.screen

@@ -15,6 +15,7 @@ import threading
 import time
 import webbrowser
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from typing import Self
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -32,6 +33,9 @@ from prehole.auth.oauth import (
 from prehole.profile import Backend, OAuth
 from prehole.secrets import Secrets, Token
 from prehole.store import Store
+from prehole.tunnel import TunnelPool
+from prehole.tunnel.connector import Route
+from prehole.tunnel.signin import sign_in_route
 
 _OPEN_TIMEOUT = 1.0
 
@@ -88,10 +92,18 @@ class LoginFlow:
     """One sign-in through a browser: start(), then wait() (or submit() what was pasted)."""
 
     def __init__(
-        self, slug: str, store: Store, *, open_browser: Callable[[str], bool] | None = None
+        self,
+        slug: str,
+        store: Store,
+        *,
+        open_browser: Callable[[str], bool] | None = None,
+        tunnels: TunnelPool | None = None,
     ) -> None:
         self.slug = slug
         self.store = store
+        self._tunnels = tunnels
+        self._held: AbstractAsyncContextManager[Route | None] | None = None
+        self._route: Route | None = None
         self.authorize_url = ""
         self.redirect_uri = ""
         self.browser_opened = False
@@ -126,8 +138,12 @@ class LoginFlow:
             raise AuthError(f"{self.slug} signs in with client credentials, not a browser")
         self._oauth, self._backend = profile.oauth, profile.backend
         self._client_secret = self.store.secrets(self.slug).client_secret
-        self._found = await endpoints(self._oauth, self._backend)
         try:
+            # the token is asked for through the tunnel, if at all; the browser stays here
+            held = sign_in_route(self.slug, self.store, self._tunnels)
+            self._route = await held.__aenter__()
+            self._held = held
+            self._found = await endpoints(self._oauth, self._backend, self._route)
             return await self._serve()
         except BaseException:  # cancelled, too: never leave the port open
             await self.close()
@@ -258,6 +274,7 @@ class LoginFlow:
                 "redirect_uri": self.redirect_uri,
                 "code_verifier": self._verifier,
             },
+            self._route,
         )
         token = token_from_response(data, self._oauth, now)
         checked = "openid" in self._oauth.scopes and token.id_token
@@ -308,19 +325,24 @@ class LoginFlow:
             self._exchange.exception()
         if self._result and not self._result.done():
             self._result.cancel()
+        held, self._held = self._held, None
+        if held is not None:
+            await held.__aexit__(None, None, None)
 
 
-async def _client_token(oauth: OAuth, backend: Backend, client_secret: str) -> Token:
+async def _client_token(
+    oauth: OAuth, backend: Backend, client_secret: str, route: Route | None
+) -> Token:
     if not client_secret:
         raise AuthError("client credentials need a client secret: none is set for this profile")
-    found = await endpoints(oauth, backend)
+    found = await endpoints(oauth, backend, route)
     form = {"grant_type": "client_credentials"}
     if oauth.scopes and oauth.scopes != ["openid"]:
         form["scope"] = " ".join(oauth.scopes)
     if oauth.audience:
         form["audience"] = oauth.audience
     now = time.time()
-    data = await request_token(found, oauth, backend, client_secret, form)
+    data = await request_token(found, oauth, backend, client_secret, form, route)
     return token_from_response(data, oauth, now)
 
 
@@ -331,6 +353,7 @@ async def login(
     open_browser: Callable[[str], bool] | None = None,
     on_url: Callable[[str], None] | None = None,
     timeout: float = 300,
+    tunnels: TunnelPool | None = None,
 ) -> Token:
     """Sign in, save the token and return it. `on_url` gets the address to show the person."""
     profile = store.load(slug)
@@ -338,9 +361,11 @@ async def login(
     if oauth is None:
         raise AuthError(f"{slug} has no OAuth sign-in configured")
     if oauth.flow == "client_credentials":
-        token = await _client_token(oauth, profile.backend, store.secrets(slug).client_secret)
+        secret = store.secrets(slug).client_secret
+        async with sign_in_route(slug, store, tunnels) as route:
+            token = await _client_token(oauth, profile.backend, secret, route)
     else:
-        async with LoginFlow(slug, store, open_browser=open_browser) as flow:
+        async with LoginFlow(slug, store, open_browser=open_browser, tunnels=tunnels) as flow:
             if on_url:
                 on_url(flow.authorize_url)
             token = await flow.wait(timeout)

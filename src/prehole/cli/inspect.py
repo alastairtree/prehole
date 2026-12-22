@@ -19,6 +19,7 @@ from prehole.cli.common import (
     shown_headers,
     styled,
     table,
+    via_host,
 )
 
 if TYPE_CHECKING:
@@ -67,6 +68,8 @@ def _flags(profile: Profile) -> str:
         flags.append(f"{len(policy.allow) + len(policy.deny)} rules")
     if profile.listen.external:
         flags.append("external")
+    if profile.tunnel.via:
+        flags.append(f"via {via_host(profile.tunnel.via)}")
     return ", ".join(flags)
 
 
@@ -86,6 +89,7 @@ def ls(as_json: Json = False) -> None:
                     "enabled": p.enabled,
                     "read_only": p.policy.read_only,
                     "running": running(store.home, slug) is not None,
+                    "via": p.tunnel.via,
                 }
                 for slug, p in profiles.items()
             ]
@@ -149,6 +153,10 @@ def show(name: Name = None, as_json: Json = False) -> None:
         ("local auth", profile.local_auth.mode),
         ("sign-in", auth_kind(profile)),
     ]
+    if (tunnel := profile.tunnel).via:
+        jumps = f", jumping through {tunnel.jump}" if tunnel.jump else ""
+        signs = ", sign-in too" if tunnel.sign_in else ""
+        rows.append(("tunnel", f"via {tunnel.via}{jumps}{signs}"))
     if profile.oauth:
         o = profile.oauth
         rows += [("issuer", o.issuer or o.token_url), ("client id", o.client_id)]
@@ -202,6 +210,7 @@ def status(name: Name = None, as_json: Json = False) -> None:
                 "enabled": profile.enabled,
                 "read_only": profile.policy.read_only,
                 "auth": token_status(store, slug, profile),
+                "via": profile.tunnel.via,
             }
         )
     if as_json:
@@ -221,6 +230,8 @@ def status(name: Name = None, as_json: Json = False) -> None:
 
             left = auth["expires_at"] - time.time()
             detail = f"token {'expires in ' + style.human_age(left) if left > 0 else 'expired'}"
+        if item["via"]:
+            detail = "  ".join(filter(None, [f"via {via_host(item['via'])}", detail]))
         rows.append(
             [
                 glyph,

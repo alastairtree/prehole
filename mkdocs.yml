@@ -51,11 +51,14 @@ nav:
   - Home: index.md
   - Quick start: quick-start.md
   - Guides:
-      - The terminal: guides/terminal.md
-      - Prefect behind single sign-on: guides/prefect.md
-      - GitHub, OpenAI, Anthropic: guides/tools.md
+      - An API behind single sign-on: guides/single-sign-on.md
       - AI agents: guides/ai-agents.md
-      - Windows, WSL and containers: guides/wsl-and-containers.md
+      - GitHub, OpenAI, Anthropic: guides/tools.md
+      - Share a proxy: guides/sharing.md
+      - The terminal: guides/terminal.md
+      - Running prehole on Windows with WSL and containers: guides/wsl-and-containers.md
+      - Through an ssh tunnel: guides/ssh-tunnel.md
+      - Prefect behind single sign-on: guides/prefect.md
   - Reference:
       - Configuration: reference/configuration.md
       - Rules: reference/rules.md

@@ -21,6 +21,7 @@ _NAMES = {
     "escape": "esc",
     "slash": "/",
     "delete": "del",
+    "backspace": "⌫",
     "up": "↑",
     "down": "↓",
     "left": "←",
@@ -34,7 +35,7 @@ MARKS = (
     (style.FAILED, style.ROSE, "broken: it says why"),
     (style.READ_ONLY, style.TEAL, "read-only, or refused"),
     ("●", style.TEAL, "signed in"),
-    ("(◉)", style.AMBER, "the hole requests pass"),
+    ("(◉)", style.AMBER, "the hole; a name in it: sent from there"),
 )
 
 COLOURS = (

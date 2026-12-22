@@ -33,7 +33,7 @@ def test_every_setting_is_documented():
 
 def test_the_login_port_is_documented():
     uri = f"http://127.0.0.1:{DEFAULT_LOGIN_PORT}/callback"
-    for page in ("guides/prefect.md", "reference/configuration.md"):
+    for page in ("guides/single-sign-on.md", "guides/prefect.md", "reference/configuration.md"):
         assert uri in (DOCS / page).read_text(encoding="utf-8")
 
 

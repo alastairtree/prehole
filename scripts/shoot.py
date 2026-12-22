@@ -27,28 +27,34 @@ from aiohttp import web
 
 from prehole.engine.events import Event
 from prehole.engine.server import ProxyServer
+from prehole.paths import Home
 from prehole.profile import OAuth, Profile
 from prehole.recipes import RECIPES
 from prehole.secrets import Secrets, Token
 from prehole.store import Store
 from prehole.tui.app import PreholeApp
-from prehole.tui.card import ProxyCard
+from prehole.tui.card import ProxyCard, share
+from prehole.tui.connect import Snippet
+from prehole.tui.dialogs import ImportProfile
+from prehole.tui.tunnel import Ask
+from prehole.tunnel import TunnelState
 
 HERE = Path(__file__).parent
 FPS = 10
 SHOWN = {
-    "prefect": "https://platform.example.org/pipelines",
+    "reports": "https://api.example.com",
     "github": "https://api.github.com",
-    "reports": "https://reports.example.com/v2",
+    "prefect": "https://platform.example.org/pipelines",
     "billing": "https://billing.example.com",
 }
-RUN = {
-    "id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
-    "name": "nightly-refresh",
-    "state": {"type": "FAILED", "message": "Flow run encountered an exception: KeyError('day')"},
-    "tags": ["etl", "nightly"],
-    "total_run_time": 41.5,
-    "next": "/api/flow_runs?page=2",
+REPORT = {
+    "id": "2026-W51",
+    "title": "Weekly report",
+    "status": "final",
+    "tags": ["sales", "weekly"],
+    "totals": {"orders": 1284, "returns": 37, "revenue": 90412.5},
+    "changes": "Returns are down 12% since the new packaging",
+    "next": "/reports?page=2",
 }
 
 
@@ -57,50 +63,53 @@ async def backend(request: web.Request) -> web.StreamResponse:
     await asyncio.sleep(random.uniform(0.02, 0.18))
     if "missing" in request.path:
         return web.json_response({"detail": "Not found"}, status=404)
-    if "report" in request.path and random.random() < 0.15:
+    if "export" in request.path:
         return web.json_response({"error": "timeout"}, status=504)
     many = random.randint(1, 5)
-    return web.json_response([RUN] * many if request.method == "POST" else RUN)
+    return web.json_response([REPORT] * many if request.method == "POST" else REPORT)
 
 
 TRAFFIC = [
-    ("prefect", "POST", "/api/flow_runs/filter", 6),
-    ("prefect", "GET", "/api/flow_runs/3fa85f64-5717-4562-b3fc-2c963f66afa6", 4),
-    ("prefect", "POST", "/api/logs/filter", 4),
-    ("prefect", "GET", "/api/deployments/name/etl/nightly", 2),
-    ("prefect", "GET", "/api/admin/version", 1),
-    ("prefect", "DELETE", "/api/flow_runs/3fa85f64-5717-4562-b3fc-2c963f66afa6", 2),
-    ("prefect", "POST", "/api/deployments/5a1b/create_flow_run", 1),
+    ("reports", "GET", "/reports/weekly", 6),
+    ("reports", "GET", "/reports/2026-W51", 4),
+    ("reports", "GET", "/reports?tag=sales&page=2", 4),
+    ("reports", "GET", "/teams/emea/targets", 2),
+    ("reports", "GET", "/reports/missing", 1),
+    ("reports", "DELETE", "/reports/2026-W51", 2),
+    ("reports", "PUT", "/reports/2026-W51/notes", 1),
+    ("reports", "GET", "/reports/2026-W51/export", 1),
     ("github", "GET", "/repos/alastairtree/prehole/issues", 4),
     ("github", "GET", "/repos/alastairtree/prehole/pulls/7", 3),
     ("github", "POST", "/repos/alastairtree/prehole/issues/7/comments", 2),
     ("github", "PATCH", "/repos/alastairtree/prehole/issues/7", 1),
-    ("github", "GET", "/users/missing", 1),
-    ("reports", "GET", "/report/weekly", 3),
-    ("reports", "PUT", "/report/weekly/notes", 1),
+    ("prefect", "POST", "/api/flow_runs/filter", 3),
+    ("prefect", "GET", "/api/deployments/name/etl/nightly", 1),
 ]
 
 
 def make_store(port: int) -> Store:
     store = Store()
     local = f"http://127.0.0.1:{port}"
-    secrets = Secrets.generate()
-    prefect = RECIPES["prefect"].build(
-        local, oauth=OAuth(issuer="https://platform.example.org/auth/realms/platform")
-    )
-    prefect.name = "Prefect"
-    prefect.policy.read_only = True
     now = time.time()
-    secrets.token = Token(
-        # header.{"preferred_username": "ada"}.signature
-        access_token="e30.eyJwcmVmZXJyZWRfdXNlcm5hbWUiOiAiYWRhIn0.c2ln",
-        refresh_token="kept",
-        obtained_at=now - 62,
-        signed_in_at=now - 9000,
-        expires_at=now + 238,
-        refresh_expires_at=now + 500_000,
-    )
-    store.create(prefect, secrets, slug="prefect")
+
+    def signed_in() -> Secrets:
+        secrets = Secrets.generate()
+        secrets.token = Token(
+            # header.{"preferred_username": "ada"}.signature
+            access_token="e30.eyJwcmVmZXJyZWRfdXNlcm5hbWUiOiAiYWRhIn0.c2ln",
+            refresh_token="kept",
+            obtained_at=now - 62,
+            signed_in_at=now - 9000,
+            expires_at=now + 238,
+            refresh_expires_at=now + 500_000,
+        )
+        return secrets
+
+    company = OAuth(issuer="https://login.example.com/realms/work")
+    reports = RECIPES["oidc"].build(local, oauth=company)
+    reports.name = "Reports"
+    reports.policy.read_only = True
+    store.create(reports, signed_in(), slug="reports")
     github = RECIPES["github"].build(local)
     github.name = "GitHub"
     github.url = local
@@ -108,7 +117,10 @@ def make_store(port: int) -> Store:
     keys = Secrets.generate()
     keys.values = dict.fromkeys(("token", "api_key"), "kept-by-prehole")
     store.create(github, keys, slug="github")
-    store.create(Profile(name="Reports", url=local), slug="reports")
+    platform = OAuth(issuer="https://platform.example.org/auth/realms/platform")
+    prefect = RECIPES["prefect"].build(local, oauth=platform)
+    prefect.name = "Prefect"
+    store.create(prefect, signed_in(), slug="prefect")
     store.create(Profile(name="Billing", url=local, enabled=False), slug="billing")
     return store
 
@@ -126,7 +138,7 @@ async def send(app: PreholeApp, session: aiohttp.ClientSession, count: int, pace
 async def call(proxy: ProxyServer, session, method: str, path: str) -> None:
     secrets = proxy.secrets
     mode = proxy.profile.local_auth.mode
-    headers = {"User-Agent": "prefect/3.9.3 (API 0.8.4)", "Accept": "application/json"}
+    headers = {"User-Agent": "report-agent/1.4", "Accept": "application/json"}
     if mode == "header":
         headers[proxy.profile.local_auth.header] = f"Bearer {secrets.local_key}"
     if mode == "basic":
@@ -145,6 +157,7 @@ class Camera:
 
     def shoot(self, out: Path) -> None:
         svg = self.app.export_screenshot(title="prehole")
+        svg = svg.replace(os.environ["PREHOLE_HOME"], "/home/ada/.prehole")
         path = self.folder / f"{len(self.pairs):04}.svg"
         path.write_text(svg, encoding="utf-8")
         self.pairs.append((path, out))
@@ -197,6 +210,67 @@ async def main(what: str, out: Path) -> None:
         if what == "demo":
             await asyncio.to_thread(animate, Path(folder), out)
     await runner.cleanup()
+    if what == "shots":
+        with tempfile.TemporaryDirectory() as folder:
+            await far_away(Path(folder), out)
+
+
+async def far_away(folder: Path, out: Path) -> None:
+    """A proxy that sends from another machine: the first question, and then traffic through it."""
+    sys.path.insert(0, str(HERE.parent / "tests"))
+    from fake_ssh import FakeSsh
+
+    runner = web.ServerRunner(web.Server(backend))
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    ssh = await FakeSsh(password="kept-by-prehole").start()
+    ssh.names["billing.internal"] = "127.0.0.1"  # only the server knows this name
+    person = folder / "person"
+    (person / ".ssh").mkdir(parents=True)
+    host = f"Host bastion\n  HostName 127.0.0.1\n  Port {ssh.port}\n"
+    (person / ".ssh" / "config").write_text(host, encoding="utf-8")
+    os.environ["HOME"] = os.environ["USERPROFILE"] = str(person)
+    os.environ.pop("SSH_AUTH_SOCK", None)
+
+    store = Store(Home(folder / "home").ensure())
+    keys = Secrets.generate()
+    keys.values["ssh_password"] = "kept-by-prehole"
+    billing = Profile(name="Billing", url=f"http://billing.internal:{port}")
+    billing.tunnel.via = "ada@bastion"
+    billing.policy.read_only = True
+    store.create(billing, keys, slug="billing")
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 34)), aiohttp.ClientSession() as session:
+        camera = Camera(app, folder, port)
+        await seen(lambda: isinstance(app.screen, Ask))
+        await asyncio.sleep(0.6)
+        camera.shoot(out / "tunnel-key.png")
+        app.screen.query_one("#yes").press()
+        proxy = app.supervisor.proxies["billing"]
+        await seen(lambda: proxy.tunnel_status().state is TunnelState.OPEN and proxy.port)
+        await app.supervisor.refresh()  # a change it finds later would undo the next line
+        proxy = app.supervisor.proxies["billing"]
+        proxy.profile = proxy.profile.model_copy(update={"url": "http://billing.internal"})
+        app.dig("billing")
+        paths = ("/invoices?month=12", "/invoices/8412", "/customers/77", "/missing")
+        for n in range(24):
+            method = "DELETE" if n % 9 == 5 else "GET"
+            await call(proxy, session, method, paths[n * 7 % 4])
+        await asyncio.sleep(0.6)
+        camera.shoot(out / "tunnel.png")
+    camera.develop(1.5)
+    await ssh.stop()
+    await runner.cleanup()
+
+
+async def seen(condition) -> None:
+    for _ in range(100):
+        if condition():
+            return
+        await asyncio.sleep(0.1)
+    raise TimeoutError("it never showed")
 
 
 async def shots(app, pilot, session, camera: Camera, out: Path) -> None:
@@ -216,7 +290,7 @@ async def shots(app, pilot, session, camera: Camera, out: Path) -> None:
         await pilot.press(key)
         await asyncio.sleep(0.4)
         if name == "rules":
-            await pilot.press("t", *"DELETE", "space", *"/api/flow_runs/42")
+            await pilot.press("t", *"DELETE", "space", *"/reports/42")
             await asyncio.sleep(0.2)
         camera.shoot(out / f"{name}.png")
         if name == "rules":
@@ -230,15 +304,47 @@ async def shots(app, pilot, session, camera: Camera, out: Path) -> None:
     await pilot.press("escape", "escape", "escape")
     await asyncio.sleep(0.5)
     app.dig("github", "connect")
+    await seen(lambda: isinstance(app.focused, Snippet))
     await asyncio.sleep(0.6)
     camera.shoot(out / "connect.png")
     await pilot.press("escape")
+    await asyncio.sleep(0.4)
+    await sharing(app, pilot, camera, out)
     for slug in SHOWN:
         app.store.update(slug, shut)
     await app.supervisor.refresh()
     disguise(app, camera.port)
     await asyncio.sleep(2)
     camera.shoot(out / "shut.png")
+
+
+async def sharing(app, pilot, camera: Camera, out: Path) -> None:
+    """The link one person sends, and what the other sees."""
+
+    def real(url: str):
+        def change(profile: Profile) -> Profile:
+            profile.url = url
+            return profile
+
+        return change
+
+    local = app.store.load("reports").url
+    app.store.update("reports", real(SHOWN["reports"]))
+    link = app.store.share_link("reports")
+    share(app, "reports")
+    await asyncio.sleep(0.4)
+    camera.shoot(out / "share.png")
+    await pilot.press("escape")
+    app.new_proxy()
+    await asyncio.sleep(0.4)
+    app.push_screen(ImportProfile())
+    await asyncio.sleep(0.3)
+    app.screen.query_one("#source").value = link
+    await asyncio.sleep(0.4)
+    camera.shoot(out / "import.png")
+    await pilot.press("escape", "escape")
+    app.store.update("reports", real(local))
+    await asyncio.sleep(0.4)
 
 
 def shut(profile: Profile) -> Profile:

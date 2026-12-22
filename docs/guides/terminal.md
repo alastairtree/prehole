@@ -35,9 +35,27 @@ When every proxy is shut, a board covers the hole:
 | ++c++ | copy the settings a tool needs |
 | ++l++ | sign in |
 | ++n++, ++d++ | new proxy, or a duplicate of this one |
-| ++e++, ++s++ | its settings, or a file to share, without secrets |
-| ++delete++ | fill the hole in: remove the proxy |
+| ++e++ | its settings |
+| ++s++ | a link to [share it](sharing.md), without secrets |
+| ++delete++ or ++backspace++ | delete the proxy, after asking |
 | ++shift+d++ | open these docs |
+
+## Inside a proxy
+
+Five pages, ++1++ to ++5++. The arrow keys go everywhere:
+
+| Key | |
+| --- | --- |
+| ++left++ ++right++ | the tab beside this one, or what is side by side on the page |
+| ++down++ | into the page, then on to the next thing in it |
+| ++up++ | back, and in the end to the tabs |
+| ++space++ | open or shut this proxy, whichever page you are on |
+| ++delete++ or ++backspace++ | delete this proxy, after asking |
+
+In the table of requests, ++up++ and ++down++ go through the requests.
+
+An amber tab means the page as a whole has the focus. In a field, a list or on a switch, keys do what they always do there:
+++space++ types a space or flips the switch. ++tab++ works too.
 
 ## Traffic
 
@@ -63,9 +81,10 @@ refused
 Everything a tool needs, ready to copy with a key or a click: the variables, one line that sets them all in your shell, a command
 to try, and the same in one go with `prehole exec`.
 
-++t++ switches between the recipe's own tool (`gh`, `prefect`, ...) and general `PREHOLE_` variables with `curl`. ++o++ switches
-the shell: PowerShell, bash / zsh, fish or a `.env` file. Prehole on Windows and the shell in WSL? See
-[Windows, WSL and containers](wsl-and-containers.md).
+On the left, the recipe's own tool (`gh`, `prefect`, ...) or general `PREHOLE_` variables with `curl`. On the right, the shell:
+bash / zsh, fish, a `.env` file or PowerShell, which comes first on Windows. Reach them with ++up++ and choose with ++left++ and
+++right++, or press ++t++ and ++o++ from anywhere on the page. ++enter++ copies the box you are on. Prehole on Windows and the shell in WSL? See
+[Running prehole on Windows with WSL and containers](wsl-and-containers.md).
 
 ## One request
 
@@ -93,7 +112,7 @@ For a backend with an API key, the same tab shows which headers carry it, and ta
 ![Editing rules and trying one](../assets/shots/rules.png)
 
 Edit the lists, then type a request under *try it* to see what would happen to it, and which rule
-decides. [How rules work](../reference/rules.md).
+decides. ++r++ switches read-only, ++t++ jumps to *try it*. [How rules work](../reference/rules.md).
 
 ## Settings
 
@@ -102,6 +121,8 @@ decides. [How rules work](../reference/rules.md).
 Everything in the profile's file, saved and applied as you leave a field.
 Each group names its table in the file, and
 ++k++ opens the [reference](../reference/configuration.md) at the setting you are on.
+
+The last button deletes the proxy: its settings, secrets and sign-in. It asks first, and the logs are kept.
 
 ## Motion and colour
 

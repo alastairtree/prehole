@@ -89,6 +89,10 @@ def note_of(item: Source) -> tuple[str, str]:
         counts = f"↑{item.messages_in} ↓{item.messages_out}"
         return counts + ("" if item.done else " live"), style.AMBER
     if item.verdict == Verdict.ERROR or (item.note and (item.status or 0) >= 500):
+        # the column is narrow: say what broke before which machine
+        if item.note.startswith("the ssh tunnel to "):
+            why = item.note.partition(": ")[2]
+            return (f"tunnel down: {why}" if why else "tunnel broke"), style.ROSE
         return item.note or "backend failed", style.ROSE
     if item.note:
         return item.note, style.MUTED
@@ -222,6 +226,8 @@ class TrafficList(ScrollView, can_focus=True):
         Binding("home", "to(0)", "first", show=False),
         Binding("end", "to(-1)", "last", show=False),
         Binding("enter", "open", "look inside", show=False),
+        Binding("left", "screen.across(-1)", "tab to the left", show=False),
+        Binding("right", "screen.across(1)", "tab to the right", show=False),
     ]
 
     class Opened(Message):
@@ -515,7 +521,6 @@ class TrafficTab(Vertical):
         ("slash", "filter"),
         ("h", "history"),
         ("f", "follow"),
-        ("2", "connect"),
         ("escape", "up"),
     ]
     DAY_KEYS: ClassVar[Keys] = [

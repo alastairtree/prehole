@@ -30,11 +30,18 @@ client ──> listener ──> host check ──> local auth ──> policy ─
 | `auth/base.py` | The `Authenticator` protocol the engine signs requests with |
 | `auth/oauth.py`, `auth/login.py`, `auth/discovery.py` | Token lifecycle, browser sign-in, finding out how a backend wants to be signed in to |
 | `tls.py` | Client TLS contexts (system trust store), local certificates |
+| `via.py` | Reading and checking `tunnel.via` and `tunnel.jump` |
+| `tunnel/pool.py` | `TunnelPool`: one tunnel per destination, shared and reference counted; `Lease` |
+| `tunnel/base.py` | The life of a tunnel: connect, wait, reconnect, states |
+| `tunnel/ssh.py`, `tunnel/socks.py` | The two kinds. Only `ssh.py` loads asyncssh, when a tunnel is used |
+| `tunnel/transport.py` | An ssh channel as an asyncio transport |
+| `tunnel/connector.py` | aiohttp's connector over a tunnel |
+| `tunnel/hostkeys.py`, `tunnel/questions.py` | Host keys; what a person is asked |
 | `logs/` | Access log, HAR capture, retention, reading them back |
 | `cli/` | Every feature as a one-liner; `cli/__init__.py` opens the UI without loading them |
 | `tui/` | The terminal UI |
 
-`engine`, `auth` and `logs` never import `cli` or `tui`.
+`engine`, `auth`, `logs` and `tunnel` never import `cli` or `tui`.
 
 ## Files
 
@@ -45,6 +52,7 @@ client ──> listener ──> host check ──> local auth ──> policy ─
   logs/<slug>/2026-01-31.log     access log, combined log format
   logs/<slug>/2026-01-31.har     full traffic, when turned on
   certs/<name>.pem, <name>.key   generated certificates
+  known_hosts                    ssh host keys accepted for tunnels
   run/<slug>.json                {"pid", "url", "started_at"} of a running proxy
 ```
 
@@ -168,6 +176,68 @@ secret went into, common API key headers, and query parameters such as `access_t
 one. Bodies are captured as sent, up to 64 KB for the UI, or up to `logging.max_mb / 4` when
 `logging.bodies` is on. A compressed body is captured decoded. Once the logs have an exchange,
 its bodies in the history are cut to 64 KB, and a proxy's history holds at most 32 MB of them.
+
+## Tunnels
+
+A tunnel changes where backend connections are made, and nothing else: policy, local credentials,
+signing, rewriting and logs all happen here.
+
+```text
+forward.py ─> aiohttp ─> TunnelConnector ─> Lease ─> Tunnel ─> direct-tcpip channel ─> backend
+                            (TLS to the backend runs through the channel, end to end)
+```
+
+- **No local port.** Each backend connection is its own `direct-tcpip` channel. A listening port
+  (`ssh -L`) would let any program on this machine reach the backend without prehole's rules.
+- **A transport, not a socket pair.** An ssh channel already has flow control, half-close and
+  errors, so `ChannelTransport` presents it to asyncio directly. A socket pair would copy twice,
+  and could not tell a broken tunnel from the end of a response: a cut body without a length
+  would pass for a whole one. A channel that goes without an end-of-file raises.
+- **Backpressure.** A paused channel stops granting window, so at most one window (2 MB) is held
+  per connection; writes pause at 256 kB.
+- **The one private part of aiohttp** is `TCPConnector._wrap_create_connection`, as in
+  aiohttp-socks. If it goes, `TunnelConnector` refuses to start rather than connect directly.
+  `loop.start_tls` also needs two private attributes of a transport (`_start_tls_compatible`,
+  `_force_close`); the TLS test covers both.
+- **Names are looked up at the far end.** The connector resolves nothing, so `localhost`,
+  `127.0.0.1` and `*.localhost` mean the far machine, and `HTTPS_PROXY` is not used.
+- **Host keys** are checked before anything secret is sent. Unknown: a question, asked once for
+  one machine, and the answer goes to `~/.prehole/known_hosts`. Changed or revoked: refused,
+  naming file and line. An entry for the name alone can vouch for a key on another port, but
+  never says that it changed.
+- **A refused credential is never sent again without a person.** A rejected or missing one puts
+  the tunnel in `needs_you`, and what was refused is remembered between runs in
+  `run/.ssh-refused.json`, as salted hashes (`tunnel/refusals.py`). It is cleared by
+  `prehole tunnel NAME` at a terminal, `T` (`Lease.retry`), or by being a different secret. So
+  does a server that hangs up twice on a key, or stops waiting while a person, or an agent
+  wanting a touch, is being waited for. What restarts a tunnel that waits: a changed
+  `ssh_password` or `ssh_passphrase`, a changed `[tunnel]`, a successful `prehole tunnel`, and
+  for host keys alone a changed known_hosts file. Network failures retry with backoff (1, 2, 5,
+  10, 30 s), and soon after a request arrives; the backoff starts afresh only once a connection
+  has lasted 30 s.
+- **Passwords** come from the secrets file or a person, go only to the machine they belong to
+  (`ssh_password_for` holds `user@host:port` and a salted hash of the password it is for), and
+  never to a jump host from the file. Only a plain `Password:` asked first is taken for the
+  password; every other question is shown in the server's words and never kept.
+- **Jump hosts** stay connected while the machine behind them is retried, so that a code is not
+  asked for again.
+- **One reader of the terminal** (`cli/stdin.py`), which can be stopped. A question whose
+  connection has gone is withdrawn and takes nothing typed with it, and `prehole exec` stops
+  asking before its command starts.
+- **`~/.ssh/config`** is the person's own and is honoured: asyncssh runs its `ProxyCommand`
+  (without a shell) and evaluates its `Match exec` (with one). A profile cannot supply either,
+  and host and user names from a profile are limited to characters a shell ignores, as a config
+  may substitute them. Agent, X11 and GSSAPI forwarding are off whatever the config says.
+- **Imports** show where requests will leave from, and nothing connects until the profile is
+  accepted.
+- **In the UI** `tui/tunnel.py` is the asker: one dialog at a time, cancelled with the tunnel. The
+  wizard holds a lease of its own on the supervisor's pool until the new proxy has one, so nothing
+  is asked twice, and writes what was to be remembered into the new profile's secrets.
+- **SOCKS5** is a small client for a tunnel someone else runs. It is only as private as the way to
+  that proxy: keep it on loopback.
+
+A far side that resets a connection looks like an ordinary end of stream: ssh has no way to say
+otherwise.
 
 ## Pointing tools at a proxy
 

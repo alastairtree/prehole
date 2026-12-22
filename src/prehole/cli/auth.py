@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import getpass
-import os
 import sys
-import threading
 import time
 from typing import TYPE_CHECKING, Annotated
 from urllib.parse import urlsplit
@@ -30,43 +27,25 @@ from prehole.cli.common import (
     split_name,
     table,
 )
+from prehole.cli.stdin import lines
 
 if TYPE_CHECKING:
     from prehole.auth.login import LoginFlow
     from prehole.profile import OAuth
     from prehole.secrets import Secrets, Token
     from prehole.store import Store
-
-
-def _pasted_lines() -> asyncio.Queue[str]:
-    """Lines typed on stdin, read without a lock that would hold up the exit."""
-    loop = asyncio.get_running_loop()
-    queue: asyncio.Queue[str] = asyncio.Queue()
-
-    def read() -> None:
-        pending = b""
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            fd = sys.stdin.fileno()
-            while chunk := os.read(fd, 4096):
-                *lines, pending = (pending + chunk).split(b"\n")
-                for line in lines:
-                    loop.call_soon_threadsafe(queue.put_nowait, line.decode("utf-8", "replace"))
-            if pending:
-                loop.call_soon_threadsafe(queue.put_nowait, pending.decode("utf-8", "replace"))
-
-    threading.Thread(target=read, daemon=True).start()
-    return queue
+    from prehole.tunnel import TunnelPool
 
 
 async def _wait_for_browser(flow: LoginFlow) -> Token:
     """Whichever comes first: the browser calling back, or its address pasted here."""
     from prehole.auth.discovery import AuthError
 
-    lines = _pasted_lines()
+    typed, stop = lines()
 
     async def paste() -> None:
         while True:
-            line = (await lines.get()).strip()
+            line = (await typed.get()).strip()
             if not line:
                 continue
             try:
@@ -81,6 +60,15 @@ async def _wait_for_browser(flow: LoginFlow) -> Token:
         return await flow.wait()
     finally:
         pasting.cancel()
+        stop()
+
+
+def _tunnels() -> TunnelPool:
+    """For sign-ins that go through a tunnel, which may have something to ask."""
+    from prehole.cli.ask import terminal_asker
+    from prehole.tunnel import TunnelPool
+
+    return TunnelPool(terminal_asker if interactive() else None)
 
 
 async def _login(store: Store, slug: str, no_browser: bool) -> Token:
@@ -90,10 +78,10 @@ async def _login(store: Store, slug: str, no_browser: bool) -> Token:
     if profile.oauth and (hosts := _other_hosts(profile.oauth)):
         print(f"Note: tokens will come from {printable(', '.join(hosts))}", flush=True)
     if profile.oauth is None or profile.oauth.flow != "browser":
-        return await login(slug, store)
+        return await login(slug, store, tunnels=_tunnels())
 
     opener = (lambda url: False) if no_browser else None
-    async with LoginFlow(slug, store, open_browser=opener) as flow:
+    async with LoginFlow(slug, store, open_browser=opener, tunnels=_tunnels()) as flow:
         opened = "Your browser should be open. If not, visit" if flow.browser_opened else "Visit"
         print(f"{opened}:\n\n  {printable(flow.authorize_url)}\n", flush=True)
         note("Signed in elsewhere? Paste the address the browser ended on here.")
@@ -133,7 +121,7 @@ def logout(name: Name = None) -> None:
     store = open_store()
     slug = pick(store, name)
     had = store.secrets(slug).token is not None
-    revoked = asyncio.run(sign_out(slug, store))
+    revoked = asyncio.run(sign_out(slug, store, _tunnels()))
     if not had:
         print(f"{slug} was not signed in.")
     else:
@@ -265,6 +253,8 @@ def secret(
     store.update_secrets(slug, change)
     print(f"{'Forgot' if unset else 'Saved'} {key} for {slug}.")
     wanted = {n for kind, n in placeholders(profile) if kind == "secret"}
+    if profile.tunnel.via:
+        wanted |= {"ssh_password", "ssh_passphrase"}
     if key != "client_secret" and key not in wanted and not unset:
         note(f"Note: nothing in {slug} uses {{secret:{key}}} yet.")
 

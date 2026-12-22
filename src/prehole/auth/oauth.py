@@ -22,6 +22,9 @@ from prehole.auth.discovery import AuthError, Endpoints, clean, endpoints, read_
 from prehole.profile import Backend, OAuth
 from prehole.secrets import Secrets, Token
 from prehole.store import Store
+from prehole.tunnel import TunnelError, TunnelPool
+from prehole.tunnel.connector import Route
+from prehole.tunnel.signin import sign_in_route
 
 _REQUEST_TIMEOUT = 30.0
 _LOCK_TIMEOUT = 60.0
@@ -147,7 +150,12 @@ def client_auth(
 
 
 async def request_token(
-    found: Endpoints, oauth: OAuth, backend: Backend, client_secret: str, form: dict[str, str]
+    found: Endpoints,
+    oauth: OAuth,
+    backend: Backend,
+    client_secret: str,
+    form: dict[str, str],
+    route: Route | None = None,
 ) -> dict[str, Any]:
     """POST to the token endpoint. TokenRequestError: refused; ProviderUnavailable: try later."""
     form = dict(form)
@@ -158,12 +166,12 @@ async def request_token(
     url = found.token_url
     try:
         async with (
-            net.json_session(backend) as session,
+            net.json_session(backend, route) as session,
             session.post(
                 url,
                 data=form,
                 headers=headers,
-                proxy=net.proxy_for(url),
+                proxy=net.proxy_for_session(session, url),
                 allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT),
             ) as response,
@@ -171,9 +179,8 @@ async def request_token(
             status = response.status
             body = await read_bounded(response)
     except (aiohttp.ClientError, TimeoutError, OSError) as error:
-        raise ProviderUnavailable(
-            f"cannot reach the sign-in provider ({type(error).__name__})"
-        ) from None
+        why = str(error) if isinstance(error, TunnelError) else type(error).__name__
+        raise ProviderUnavailable(f"cannot reach the sign-in provider ({why})") from None
     if body is None:
         raise ProviderUnavailable("the sign-in provider's answer was far too big")
     try:
@@ -286,6 +293,7 @@ class OAuthAuthenticator:
     ) -> None:
         self.slug = slug
         self.store = store
+        self.route: Route | None = None  # set when tokens are to be fetched through a tunnel
         self._on_change = on_change
         self._clock = clock  # what token times are compared with
         self._monotonic = monotonic  # for intervals, which a clock correction must not stretch
@@ -659,7 +667,7 @@ class OAuthAuthenticator:
     ) -> Token:
         if self._found is None:
             try:
-                self._found = await endpoints(oauth, backend)
+                self._found = await endpoints(oauth, backend, self.route)
             except AuthError as error:
                 raise ProviderUnavailable(str(error)) from None
         if oauth.flow == "client_credentials":
@@ -673,7 +681,7 @@ class OAuthAuthenticator:
             assert previous is not None  # noqa: S101
             form = {"grant_type": "refresh_token", "refresh_token": previous.refresh_token}
         now = self._clock()
-        data = await request_token(self._found, oauth, backend, client_secret, form)
+        data = await request_token(self._found, oauth, backend, client_secret, form, self.route)
         return token_from_response(data, oauth, now, previous)
 
     # in the background
@@ -736,8 +744,10 @@ class OAuthAuthenticator:
 # -- signing out -------------------------------------------------------------------------------
 
 
-async def _revoke(oauth: OAuth, backend: Backend, client_secret: str, token: Token) -> bool:
-    found = await endpoints(oauth, backend)
+async def _revoke(
+    oauth: OAuth, backend: Backend, client_secret: str, token: Token, route: Route | None
+) -> bool:
+    found = await endpoints(oauth, backend, route)
     requests: list[tuple[str, dict[str, str]]] = []
     if found.revocation_url:
         for name, value in (
@@ -750,14 +760,14 @@ async def _revoke(oauth: OAuth, backend: Backend, client_secret: str, token: Tok
         # Keycloak and friends end the session on a POST of the refresh token
         requests.append((found.end_session_url, {"refresh_token": token.refresh_token}))
     done = bool(requests)
-    async with net.json_session(backend) as session:
+    async with net.json_session(backend, route) as session:
         for url, form in requests:
             headers = client_auth(found, oauth, client_secret, form)
             async with session.post(
                 url,
                 data=form,
                 headers=headers,
-                proxy=net.proxy_for(url),
+                proxy=net.proxy_for_session(session, url),
                 allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as response:
@@ -765,7 +775,7 @@ async def _revoke(oauth: OAuth, backend: Backend, client_secret: str, token: Tok
     return done
 
 
-async def logout(slug: str, store: Store) -> bool:
+async def logout(slug: str, store: Store, tunnels: TunnelPool | None = None) -> bool:
     """Forget the token, revoking it first when possible. True if the provider confirmed."""
     profile = store.load(slug)
     revoked = False
@@ -778,8 +788,13 @@ async def logout(slug: str, store: Store) -> bool:
         if profile.oauth is not None:
             # signing out locally must work whatever the provider does
             with contextlib.suppress(Exception):
-                revoked = await _revoke(
-                    profile.oauth, profile.backend, secrets.client_secret, secrets.token
-                )
+                async with sign_in_route(slug, store, tunnels) as route:
+                    revoked = await _revoke(
+                        profile.oauth,
+                        profile.backend,
+                        secrets.client_secret,
+                        secrets.token,
+                        route,
+                    )
         _save(store, slug, None)
     return revoked

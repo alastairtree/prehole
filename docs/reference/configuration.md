@@ -41,7 +41,7 @@ In the tables below, **In the UI** is the label to look for. A label alone is on
 | --- | --- | --- | --- |
 | `name`{ #name } | the host name | name | The friendly name |
 | `url`{ #url } |  | backend address | The backend, with an optional base path. A request for `/x` goes to `<url>/x` |
-| `enabled`{ #enabled } | `true` | open (also ++space++ on the surface) | Start it when prehole starts |
+| `enabled`{ #enabled } | `true` | open (also ++space++ on any page about the proxy) | Start it when prehole starts |
 | `recipe`{ #recipe } |  | - | The recipe it was made from |
 | `notes`{ #notes } |  | notes | Anything you want to remember |
 
@@ -131,6 +131,44 @@ The **talking to the backend** group.
 | `mask_credentials`{ #backend-mask-credentials } | `true` | mask echoes | Blank out the real credential if a response echoes it |
 | `connect_timeout`{ #backend-connect-timeout } | `30` | connect timeout | Seconds |
 
+## `[tunnel]`: send requests from another machine { #tunnel }
+
+The **send from another machine** group.
+
+With a tunnel, the request to the backend is made by another machine: over ssh, or through a SOCKS
+proxy you already run. `localhost` in `url` then means *that* machine, and names are looked up
+there. Without `via` there is no tunnel.
+
+| Key | Default | In the UI | |
+| --- | --- | --- | --- |
+| `via`{ #tunnel-via } | | send from | The machine requests leave from: `user@host`, `host:port`, `ssh://user@host:port` or a `Host` of `~/.ssh/config`. For a tunnel that is already open (`ssh -D 1080`), `socks5://127.0.0.1:1080` |
+| `key_file`{ #tunnel-key-file } | | ssh key | A private key to use besides the agent and the usual ones |
+| `jump`{ #tunnel-jump } | | jump through | Machines to go through first, like `ssh -J`; several with commas |
+| `sign_in`{ #tunnel-sign-in } | `false` | sign-in too | Fetch OAuth tokens through the tunnel too, for a provider that only that side can reach. The browser part stays on your machine |
+
+```sh
+prehole add http://localhost:8080 --via me@server
+prehole tunnel NAME        # connect, answer what it asks, check the backend answers
+prehole set NAME 'tunnel.via=ssh -i ~/key.pem -p 2222 -J hop ubuntu@1.2.3.4'
+```
+
+`--via` and `tunnel.via=` also take a whole `ssh` command, as pasted. Nothing in it is run;
+an option prehole cannot honour, such as `-L`, is an error that names it.
+
+Signing in to ssh works as with `ssh`: `~/.ssh/config`, the agent, your usual keys, `key_file`,
+then a password, a one-time code or a key's passphrase, asked on the terminal. To keep the last
+two for later: `prehole secret NAME ssh_password` or `ssh_passphrase`. They are never written to
+the profile. A saved password belongs to the machine it first signed in to, and is never given to
+a jump host or to another machine; prehole asks instead.
+
+A host key you have not seen is a question, and the answer is kept in `~/.prehole/known_hosts`
+(your own `known_hosts` is read, never written). A host key that changed is always refused.
+
+The connection is shared by all proxies that go the same way, kept alive, and made again when it
+drops. When it needs a person it says so (`needs you`) and does not retry until you have acted,
+so that a wrong password cannot lock an account. What a server refused is not sent again, by this
+run or the next, until you press `T`, run `prehole tunnel NAME` or change the secret.
+
 ## `[logging]` { #logging }
 
 The **logs** group.
@@ -168,13 +206,7 @@ leaves it out, and `prehole exec` then removes one of your own by that name too.
 
 ## Sharing
 
-```bash
-prehole share reports          # a link to paste in a chat, and where the file is
-prehole import 'prehole:…'     # on the other side; a file works too
-```
-
-Your friend signs in, or supplies the API key, for themselves. Importing shows what the profile
-does before it is saved.
+A profile holds no secrets, so it can go to a friend as a link or a file: [Share a proxy](../guides/sharing.md).
 
 ## Files
 
@@ -184,5 +216,6 @@ does before it is saved.
 | `secrets/` | Local credentials, API keys and tokens. Never share it |
 | `logs/` | Traffic logs |
 | `certs/` | Certificates prehole made |
+| `known_hosts` | Host keys you accepted for tunnels |
 
 `PREHOLE_HOME` moves the folder.

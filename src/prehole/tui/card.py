@@ -26,7 +26,7 @@ from prehole.engine.events import Event, EventKind, Verdict
 from prehole.engine.server import ProxyServer, ProxyState
 from prehole.profile import Profile
 from prehole.store import Broken, StoreError, missing_secrets, placeholders
-from prehole.tui import prefs
+from prehole.tui import prefs, tunnel
 from prehole.tui.connect import variables
 from prehole.tui.lane import Lane
 from prehole.tui.traffic import clean
@@ -75,7 +75,16 @@ def backend_address(url: str) -> str:
 
 
 def needs_person(proxy: ProxyServer) -> bool:
-    return proxy.authenticator.status().state is AuthState.SIGN_IN
+    return proxy.authenticator.status().state is AuthState.SIGN_IN or tunnel.needs_you(proxy)
+
+
+def show_hop(lane: Lane, proxy: ProxyServer) -> None:
+    """Put the far end of the tunnel, if there is one, in the lane's hole."""
+    status = proxy.tunnel_status()
+    if status is None:
+        lane.set_hop("")
+    else:
+        lane.set_hop(clean(tunnel.far(status.via)), status.state)
 
 
 def token_line(proxy: ProxyServer, now: float | None = None, *, fix: str = "e") -> Text:
@@ -222,9 +231,15 @@ def duplicate(app: PreholeApp, slug: str) -> None:
 def remove(app: PreholeApp, slug: str) -> None:
     from prehole.tui.dialogs import Confirm
 
+    name = shorten(_named(app, slug), 40)
+
     async def work() -> None:
         app.store.delete(slug)
+        for screen in app.screen_stack:
+            if getattr(screen, "slug", "") == slug:
+                screen.__dict__["deleted_here"] = True  # it need not say that someone did
         await app.supervisor.refresh()
+        app.notify(f"the {name} proxy is deleted", timeout=3, markup=False)
 
     def answered(yes: bool | None) -> None:
         if yes:
@@ -232,9 +247,10 @@ def remove(app: PreholeApp, slug: str) -> None:
 
     app.push_screen(
         Confirm(
-            f"fill in {shorten(_named(app, slug), 40)}?",
-            "The profile and its secrets are removed. The logs are kept.",
-            "fill it in",
+            f"fill in {name}'s hole?",
+            "The proxy's settings, secrets and sign-in are deleted. This cannot be undone. "
+            "Its logs are kept.",
+            f"delete {name} proxy",
         ),
         answered,
     )
@@ -286,7 +302,7 @@ def sign_in(app: PreholeApp, slug: str) -> None:
 class _Line(Widget):
     """A line of text worked out when drawn, so it always fits the width there is."""
 
-    DEFAULT_CSS = "_Line { height: 1; width: 1fr; }"
+    DEFAULT_CSS = "_Line { height: 1; width: 1fr; } _Line.wraps { height: auto; }"
 
     def __init__(self, draw: Callable[[int], Text], *, id: str) -> None:
         super().__init__(id=id)
@@ -294,7 +310,8 @@ class _Line(Widget):
 
     def render(self) -> Text:
         text = self._draw(self.size.width)
-        text.no_wrap, text.overflow = True, "ellipsis"
+        wraps = self.has_class("wraps")
+        text.no_wrap, text.overflow = not wraps, "fold" if wraps else "ellipsis"
         return text
 
 
@@ -370,7 +387,8 @@ class ProxyCard(Card):
         Binding("d", "duplicate", "duplicate"),
         Binding("e", "edit", "edit settings"),
         Binding("s", "share", "share"),
-        Binding("delete", "remove", "fill it in (remove)"),
+        Binding("T", "tunnel", "try the tunnel again"),
+        Binding("delete,backspace", "remove", "delete it (asks first)"),
     ]
 
     def __init__(self, slug: str) -> None:
@@ -393,6 +411,9 @@ class ProxyCard(Card):
             sign_in = [("l", "sign in")]
         elif proxy and missing_secrets(proxy.profile, proxy.secrets):
             sign_in = [("l", "add key")]
+        third = ("r", "read-only")
+        if proxy and proxy.tunnel and tunnel.trouble(proxy):
+            third = ("T", "try tunnel")
         if proxy and proxy.state is ProxyState.ERROR and "port" in proxy.error:
             door = ("e", "change port")  # space would only say the same again
         else:
@@ -402,8 +423,10 @@ class ProxyCard(Card):
             door,
             *sign_in,
             ("c", "connect"),
-            ("r", "read-only"),
+            third,
             ("n", "new"),
+            # where there is room: it is in the settings and in ctrl+p too
+            *([("delete", "delete")] if self.app.size.width >= 100 else []),
         ]
 
     def compose(self) -> ComposeResult:
@@ -427,12 +450,16 @@ class ProxyCard(Card):
         if lane.open != is_open:
             lane.set_open(is_open)
         lane.display = is_open
+        show_hop(lane, proxy)
         self.query_one("#third").display = is_open
         self.set_class(not is_open, "shut")
         self._fit()
         self.draw_title()
+        # why a tunnel is not open must be readable whole, however long
+        third = self.query_one("#third")
+        third.set_class(not proxy.error and tunnel.trouble(proxy) is not None, "wraps")
         for line in self.query(_Line):
-            line.refresh()
+            line.refresh(layout=line is third)
 
     def on_resize(self) -> None:
         self._fit()
@@ -446,9 +473,12 @@ class ProxyCard(Card):
         near = local_address(proxy)
         room = width - cell_len(near) - 2  # the gaps each side of the lane
         lane = 14 if width < 90 else max(20, width * 2 // 5) if self.is_open else 3
+        status = proxy.tunnel_status()
+        if status and self.is_open:  # the far end's name has to fit in the hole
+            lane = max(lane, min(cell_len(clean(tunnel.far(status.via))), 20) + 10)
         far = min(cell_len(backend_address(proxy.profile.url)), max(8, room - lane))
         if not self.is_open:
-            far = min(cell_len(backend_address(proxy.profile.url)) + 2, room + 1)
+            far = min(cell_len(self._onward(proxy)), room + 1)
         for name, size in (("#near", cell_len(near) + (0 if self.is_open else 1)), ("#far", far)):
             line = self.query_one(name)
             line.styles.width = size
@@ -486,7 +516,13 @@ class ProxyCard(Card):
         address = clean(backend_address(proxy.profile.url))
         if self.is_open:
             return Text(shorten(address, width), style.MUTED)
-        return Text(f"→ {shorten(address, width - 2)}", style.MUTED)
+        return Text(shorten(self._onward(proxy), width), style.MUTED)
+
+    def _onward(self, proxy: ProxyServer) -> str:
+        """Where a shut proxy's requests would go."""
+        address = clean(backend_address(proxy.profile.url))
+        status = proxy.tunnel_status()
+        return f"→ {clean(tunnel.far(status.via))} → {address}" if status else f"→ {address}"
 
     def _second(self, width: int) -> Text:
         proxy = self.proxy
@@ -505,6 +541,8 @@ class ProxyCard(Card):
             return Text()
         if proxy.error:  # open, but its rules cannot be read
             return Text(f"✕ refusing everything: {clean(proxy.error)} · press e", style.ROSE)
+        if stuck := tunnel.trouble(proxy):
+            return stuck
         return token_line(proxy, fix="l")
 
     def traffic(self, event: Event) -> None:
@@ -546,6 +584,9 @@ class ProxyCard(Card):
     def action_share(self) -> None:
         share(self.prehole, self.slug)
 
+    def action_tunnel(self) -> None:
+        tunnel.poke(self.prehole, self.slug)
+
     def action_remove(self) -> None:
         remove(self.prehole, self.slug)
 
@@ -556,7 +597,7 @@ class BrokenCard(Card):
     KEYS: ClassVar[Keys] = [("c", "copy path"), ("delete", "remove"), ("n", "new")]
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("c", "copy_path", "copy the file's path"),
-        Binding("delete", "remove", "remove the file"),
+        Binding("delete,backspace", "remove", "remove the file"),
     ]
 
     def __init__(self, broken: Broken) -> None:

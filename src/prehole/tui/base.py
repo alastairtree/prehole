@@ -9,12 +9,15 @@ from rich.cells import cell_len
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
+from textual.css.query import NoMatches
+from textual.dom import DOMNode
 from textual.message_pump import MessagePump
 from textual.reactive import reactive
 from textual.screen import Screen
 from textual.timer import Timer
 from textual.widget import Widget
-from textual.widgets import Input, TextArea
+from textual.widgets import Input, Select, TextArea
+from textual.widgets._select import SelectOverlay
 
 from prehole.engine.events import Event
 from prehole.engine.server import ProxyState
@@ -129,7 +132,7 @@ class KeyBar(Widget):
         "slash": "/",
         "delete": "del",
     }
-    ARROWS: ClassVar[dict[str, str]] = {"↑": "up", "↓": "down"}
+    ARROWS: ClassVar[dict[str, str]] = {"↑": "up", "↓": "down", "←": "left", "→": "right"}
     RANGES: ClassVar[set[str]] = {"1-5"}  # several keys, so no one thing a click could do
 
     def render(self) -> Text:
@@ -142,11 +145,11 @@ class KeyBar(Widget):
             start = out.cell_len
             out.append(label, MUTED if key in self.RANGES else f"bold {AMBER}")
             out.append(f" {does}", MUTED)
-            if key == "↑↓":  # each arrow is its own button; the word after them goes down
+            if key in ("↑↓", "←→"):  # each arrow is its own button; the word is the second's
                 self._spans += [
                     (range(start + i, start + i + 1), self.ARROWS[a]) for i, a in enumerate(key)
                 ]
-                self._spans.append((range(start + len(key), out.cell_len), "down"))
+                self._spans.append((range(start + len(key), out.cell_len), self.ARROWS[key[1]]))
             elif key not in self.RANGES:
                 self._spans.append((range(start, out.cell_len), key))
             out.append(gap)
@@ -168,6 +171,22 @@ def every(node: MessagePump, seconds: float, callback: Callable[[], object]) -> 
             callback()
 
     return node.set_interval(seconds, tick)
+
+
+def there(node: DOMNode, selector: str | type[Widget]) -> bool:
+    """Whether a node has such a part yet, or still: `query` would go through all of the screen."""
+    try:
+        node.query_one(selector)
+    except NoMatches:
+        return False
+    return True
+
+
+def takes_space(widget: Widget | None) -> bool:
+    """Whether space is typed into it, or flips or opens it."""
+    from prehole.tui.toggle import Toggle
+
+    return isinstance(widget, Input | TextArea | Select | SelectOverlay | Toggle)
 
 
 class DepthScreen(Screen[None]):
@@ -215,7 +234,23 @@ class DepthScreen(Screen[None]):
         self.call_after_refresh(self.refresh_keys)
 
     def keys_now(self) -> Keys:
-        """Keys to show. A focused widget (or its parents) with KEYS of its own wins."""
+        """Keys to show, and before the way up the one that opens or shuts the proxy, if any."""
+        keys = self._keys_of_focus()
+        proxy = self.prehole.supervisor.proxies.get(getattr(self, "slug", ""))
+        if proxy is None or any(key == "space" for key, _ in keys) or takes_space(self.focused):
+            return keys
+        up = next((i for i, (key, _) in enumerate(keys) if key == "escape"), len(keys))
+        door = "shut" if proxy.state is ProxyState.RUNNING else "open"
+        return [*keys[:up], ("space", door), *keys[up:]]
+
+    def action_open_shut(self) -> None:
+        from prehole.tui.card import toggle_open
+
+        if slug := getattr(self, "slug", ""):
+            toggle_open(self.prehole, slug)
+
+    def _keys_of_focus(self) -> Keys:
+        """A focused widget (or its parents) with KEYS of its own wins."""
         node = self.focused
         while node is not None and node is not self:
             own = getattr(node, "KEYS", None)
@@ -228,11 +263,11 @@ class DepthScreen(Screen[None]):
         # in a text field `?` is typed, so it is not offered
         typing = isinstance(self.focused, Input | TextArea)
         more = () if typing else (("question_mark", "more"),)
-        for bar in self.query(KeyBar):
+        for bar in self.query_children(KeyBar):
             bar.keys = (*self.keys_now(), *more)
 
     def refresh_bar(self) -> None:
-        for bar in self.query(DepthBar):
+        for bar in self.query_children(DepthBar):
             bar.tick += 1
 
     def action_climb(self) -> None:

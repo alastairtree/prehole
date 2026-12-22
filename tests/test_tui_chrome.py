@@ -10,6 +10,7 @@ import time
 import pytest
 from rich.color import Color, ColorSystem
 from textual.widgets import Input, Static, TabbedContent
+from textual.widgets._toast import Toast, ToastRack
 
 from prehole import DOCS_URL, style
 from prehole.paths import Home
@@ -351,9 +352,27 @@ async def test_the_docs_open_from_the_surface(store, monkeypatch, how):
             await pilot.press("D")
         else:
             await pilot.click("#left DocsLink")
-        await until(pilot, lambda: any(n.message == DOCS_URL for n in app._notifications))
+        await until(pilot, lambda: any(DOCS_URL in n.message for n in app._notifications))
         assert opened == [DOCS_URL]
         assert "open the docs" in [title for title, _, _ in commands(app)]
+
+
+async def test_an_address_that_wraps_is_one_link(store, monkeypatch):
+    monkeypatch.setattr("prehole.tui.app.browse", lambda url: False)
+    address = f"{DOCS_URL}reference/configuration/#client-variables-only-for-exec"
+    app = PreholeApp(store)
+    async with app.run_test(size=(80, 24), notifications=True) as pilot:
+        app.show_page(address)
+        toasts = app.screen.get_child_by_type(ToastRack)
+        await until(pilot, lambda: any(t.region.size for t in toasts.walk_children(Toast)))
+        await pilot.pause()
+        toast = next(iter(toasts.walk_children(Toast)))
+        rows = [toast.render_line(y) for y in range(toast.size.height)]
+    links = [{s.style.link for s in row if s.style and s.style.link} for row in rows]
+    rows_linked = [found for found in links if found]
+    assert len(rows_linked) > 1 and all(found == {address} for found in rows_linked)
+    shown = "".join(row.text.strip() for row in rows)
+    assert address.removeprefix("https://") in shown and "https:" not in shown
 
 
 async def test_first_start_links_the_docs(store):

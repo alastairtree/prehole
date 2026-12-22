@@ -93,6 +93,12 @@ def _assign(data: dict[str, Any], assignment: str) -> None:
     append = key.endswith("+")
     keys = key.removesuffix("+").split(".")
     path = tuple(keys[:-1])
+    if key == "tunnel.via" and _pasted_ssh(data, value):
+        return
+    if key == "tunnel.key_file":
+        from prehole.tunnel.command import absolute_key
+
+        value = absolute_key(value)
     if path[:1] == ("oauth",) and data.get("oauth") is None:
         data["oauth"] = {}
     node = data
@@ -125,6 +131,21 @@ def _assign(data: dict[str, Any], assignment: str) -> None:
         raise CliError(f"{key} is a group of settings: set one inside it, like {key}.NAME")
     else:
         node[last] = value
+
+
+def _pasted_ssh(data: dict[str, Any], value: str) -> bool:
+    """Take a whole ssh command apart into the tunnel's settings."""
+    from prehole.tunnel.command import looks_like_ssh, parse_ssh
+
+    if not looks_like_ssh(value):
+        return False
+    try:
+        parsed = parse_ssh(value)
+    except ValueError as error:
+        raise CliError(f"tunnel.via: {error}") from None
+    # a whole command says all of it: no key or jump is left over from the last one
+    data["tunnel"].update(via=parsed.via, key_file=parsed.key_file, jump=parsed.jump)
+    return True
 
 
 def set_(

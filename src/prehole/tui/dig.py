@@ -12,19 +12,29 @@ from textual.containers import Horizontal, Vertical
 from textual.content import Content
 from textual.widget import Widget
 from textual.widgets import Input, Select, Static, TabbedContent, TabPane, Tabs, TextArea
+from textual.widgets._select import SelectOverlay
 
 from prehole import style
 from prehole.engine.events import Event, EventKind, Exchange, Verdict
 from prehole.engine.server import ProxyServer, ProxyState
-from prehole.tui.base import DepthScreen, every
-from prehole.tui.card import backend_address, local_address, sparkline, token_line
+from prehole.tui import tunnel
+from prehole.tui.base import DepthScreen, every, takes_space, there
+from prehole.tui.card import (
+    backend_address,
+    local_address,
+    remove,
+    show_hop,
+    sparkline,
+    token_line,
+)
 from prehole.tui.connect import ConnectTab
 from prehole.tui.lane import Lane
 from prehole.tui.rules import RulesTab
 from prehole.tui.settings import SettingsTab
 from prehole.tui.signin_tab import SignInTab
+from prehole.tui.stops import ARROWS, rows_of
 from prehole.tui.toggle import Toggle
-from prehole.tui.traffic import TrafficTab, clean
+from prehole.tui.traffic import TrafficList, TrafficTab, clean
 
 TABS = ("traffic", "connect", "signin", "rules", "settings")
 _SPAN = 24  # seconds of activity in the sparkline
@@ -35,7 +45,7 @@ class Mouth(Vertical):
 
     DEFAULT_CSS = f"""
     Mouth {{
-        height: 4; border: round {style.RIM}; padding: 0 1; margin: 0;
+        height: auto; border: round {style.RIM}; padding: 0 1; margin: 0;
         border-title-color: {style.TEXT}; border-title-style: bold;
     }}
     Mouth Horizontal {{ height: 1; }}
@@ -43,7 +53,8 @@ class Mouth(Vertical):
     Mouth #remote {{ width: auto; max-width: 40%; padding-left: 1; text-wrap: nowrap;
         text-overflow: ellipsis; color: {style.MUTED}; }}
     Mouth #pulse {{ width: auto; }}
-    Mouth #standing {{ width: 1fr; text-align: right; text-wrap: nowrap;
+    Mouth #why {{ height: auto; display: none; }}
+    Mouth #standing {{ width: 1fr; padding-left: 2; text-align: right; text-wrap: nowrap;
         text-overflow: ellipsis; }}
     """
 
@@ -60,6 +71,7 @@ class Mouth(Vertical):
         with Horizontal():
             yield Static(id="pulse")
             yield Static(id="standing")
+        yield Static(id="why")
 
     def show(self, proxy: ProxyServer) -> None:
         profile = proxy.profile
@@ -76,6 +88,7 @@ class Mouth(Vertical):
         lane = self.query_one(Lane)
         if lane.open != running:
             lane.set_open(running)
+        show_hop(lane, proxy)
         self.query_one("#local", Static).update(Text(local_address(proxy)))
         self.query_one("#remote", Static).update(Text(clean(backend_address(profile.url))))
         pulse = sparkline(proxy.stats.per_second(_SPAN))
@@ -84,12 +97,19 @@ class Mouth(Vertical):
             pulse.append(f"  {style.human_ms(latency)}", style.MUTED)
         self.query_one("#pulse", Static).update(pulse)
         self.query_one("#standing", Static).update(self._standing(proxy))
+        # the whole of what stops a tunnel, on as many lines as it takes
+        stuck = tunnel.trouble(proxy) if proxy.state is ProxyState.RUNNING else None
+        why = self.query_one("#why", Static)
+        why.display = stuck is not None and not proxy.error
+        why.update(stuck or "")
 
     def _standing(self, proxy: ProxyServer) -> Text:
         if proxy.state is ProxyState.ERROR or proxy.error:
             return Text(f"✕ {clean(proxy.error)}", style.ROSE)
         if proxy.state is ProxyState.STOPPED:
             return Text("○ shut", style.MUTED)
+        if tunnel.trouble(proxy):
+            return Text()  # said in full on the line below
         line = token_line(proxy)
         # the card's keys are the surface's: down here those things live under 3
         if "press " in line.plain:
@@ -115,15 +135,21 @@ class Dig(DepthScreen):
         Binding("3", "tab('signin')", "backend credentials"),
         Binding("4", "tab('rules')", "rules"),
         Binding("5", "tab('settings')", "settings"),
+        *ARROWS,
+        Binding("space", "open_shut", "open or shut the proxy"),
+        Binding("T", "tunnel", "try the tunnel again"),
+        Binding("delete,backspace", "remove", "delete the proxy (asks first)"),
         Binding("escape", "climb", "climb up"),
     ]
-    KEYS = [("1-5", "tabs"), ("escape", "climb up")]
+    KEYS = [("←→", "tabs"), ("escape", "climb up")]
+    AUTO_FOCUS = ""  # each tab says what has the focus
 
     def __init__(self, slug: str, tab: str = "traffic") -> None:
         super().__init__()
         self.slug = slug
         self.first_tab = tab if tab in TABS else "traffic"
         self._gone = False
+        self.deleted_here = False
 
     @property
     def proxy(self) -> ProxyServer | None:
@@ -151,6 +177,8 @@ class Dig(DepthScreen):
         if self.proxy is None:
             self.call_after_refresh(self._fall_out)
             return
+        for tabs in self.query(Tabs):  # none, if it was left already
+            tabs.can_focus = False  # the page itself stands for them
         self._show()
         every(self, 1, self._show)
         self.call_after_refresh(self._focus_tab)
@@ -162,7 +190,7 @@ class Dig(DepthScreen):
 
     def _show(self) -> None:
         # a screen popped while it was being built has only some of its parts
-        if (proxy := self.proxy) and self.query(Lane):
+        if (proxy := self.proxy) and there(self, Lane):
             self.query_one(Mouth).show(proxy)
 
     def _fall_out(self) -> None:
@@ -170,7 +198,8 @@ class Dig(DepthScreen):
         stack = self.app.screen_stack
         if self not in stack:
             return
-        self.notify("that hole was filled in elsewhere", timeout=4)
+        if not self.deleted_here:
+            self.notify("that proxy was deleted elsewhere", timeout=4)
         for _ in range(len(stack) - stack.index(self)):
             self.app.pop_screen()
 
@@ -184,10 +213,57 @@ class Dig(DepthScreen):
         return self.query_one(f"#{self.tab}", TabPane).children[0]
 
     def _focus_tab(self) -> None:
-        if not self.query("TabPane > *"):
+        if not there(self, "TabPane > *"):
             return
-        self.set_focus(self._pane().primary())
+        pane = self._pane()
+        if self.focused is None or pane not in self.focused.ancestors_with_self:
+            self.set_focus(pane.primary())  # else someone was quicker
         self.refresh_keys()
+
+    def refresh_keys(self) -> None:
+        super().refresh_keys()
+        self.light()
+
+    def light(self) -> None:
+        """Light the tab while the page as a whole has the focus, and not something on it."""
+        if there(self, "TabPane > *"):
+            self.set_class(self._on_page(self.focused), "at-tabs")
+
+    def _on_page(self, focused: Widget | None) -> bool:
+        if isinstance(focused, TrafficList):
+            return not focused.shown  # nothing on it to be on
+        return focused is None or focused is self._pane()
+
+    def action_step(self, by: int) -> None:
+        """Up or down a line of what can have the focus; over the top is the page again."""
+        pane, focused = self._pane(), self.focused
+        rows = rows_of(pane, self.focus_chain)
+        at = next((i for i, row in enumerate(rows) if focused in row), -1)
+        to = at + by
+        if 0 <= to < len(rows):
+            column = rows[at].index(focused) if at >= 0 and focused is not None else 0
+            self.set_focus(rows[to][min(column, len(rows[to]) - 1)])
+        elif to < 0 and pane.can_focus:
+            self.set_focus(pane)
+            pane.scroll_home(animate=False)
+        elif to >= len(rows):
+            pane.scroll_end(animate=False)
+
+    def action_across(self, by: int) -> None:
+        """To what is beside the focus, or else to the next tab."""
+        pane, focused = self._pane(), self.focused
+        row = next((r for r in rows_of(pane, self.focus_chain) if focused in r), [])
+        if len(row) > 1 and focused is not None:
+            self.set_focus(row[max(0, min(len(row) - 1, row.index(focused) + by))])
+        elif not takes_space(focused):  # those are too easily left by mistake
+            to = TABS.index(self.tab) + by
+            if 0 <= to < len(TABS):
+                self.action_tab(TABS[to])
+
+    def action_remove(self) -> None:
+        if isinstance(self.focused, SelectOverlay):
+            return  # an open list closes before anything else happens
+        remove(self.prehole, self.slug)
 
     def action_tab(self, name: str) -> None:
         self.set_focus(None)
@@ -195,14 +271,15 @@ class Dig(DepthScreen):
         self.call_after_refresh(self._focus_tab)
 
     def on_tabbed_content_tab_activated(self) -> None:
-        if not self.query("TabPane > *"):
+        if not there(self, "TabPane > *"):
             return
         pane = self._pane()
         if refresh := getattr(pane, "refresh_view", None):
             refresh()
-        if isinstance(self.focused, Tabs):
-            return
         self.call_after_refresh(self._focus_tab)
+
+    def action_tunnel(self) -> None:
+        tunnel.poke(self.prehole, self.slug)
 
     def action_climb(self) -> None:
         focused = self.focused
@@ -218,7 +295,7 @@ class Dig(DepthScreen):
     # -- what happens
 
     def traffic(self, events: list[Event]) -> None:
-        if not self.query(Lane) or not self.query("SettingsTab Field"):
+        if not there(self, Lane) or not there(self, "SettingsTab Field"):
             return  # not built yet, or being taken down
         lane = self.query_one(Lane)
         arrived: dict[int, Exchange] = {}
@@ -238,6 +315,7 @@ class Dig(DepthScreen):
                 lane.answer(exchange.id, style.status_style(exchange.status))
         if arrived:
             self.query_one(TrafficTab).arrived(list(arrived.values()))
+            self.light()
         if changed:
             if self.proxy is None:
                 if not self._gone:
@@ -245,5 +323,7 @@ class Dig(DepthScreen):
                     self.call_after_refresh(self._fall_out)
                 return
             self._show()
-            for kind in (ConnectTab, SignInTab, RulesTab, SettingsTab):
-                self.query_one(kind).refresh_view()
+            self.refresh_keys()  # open or shut
+            # the others are refreshed when they are opened
+            if refresh := getattr(self._pane(), "refresh_view", None):
+                refresh()

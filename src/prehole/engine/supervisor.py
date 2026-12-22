@@ -12,6 +12,7 @@ from ..logs.writer import Cleared, TrafficLog
 from ..profile import Profile
 from ..secrets import Secrets
 from ..store import Broken, Store
+from ..tunnel import TunnelPool
 from .events import Bus, Event, EventKind
 from .exchange import Retention
 from .server import ProxyServer, ProxyState
@@ -49,10 +50,12 @@ class Supervisor:
         authenticator_factory: AuthenticatorFactory = default_authenticator,
         only: Iterable[str] | None = None,
         private: bool = False,
+        tunnels: TunnelPool | None = None,
     ) -> None:
         """`private` proxies take a random port and are not advertised to other preholes."""
         self.store = store
         self.bus = Bus()
+        self.tunnels = tunnels or TunnelPool()  # its `asker` is how a UI answers them
         self.proxies: dict[str, ProxyServer] = {}
         self.broken: list[Broken] = []
         self._factory = authenticator_factory
@@ -85,6 +88,7 @@ class Supervisor:
             self._watcher = None
         async with self._lock:
             await asyncio.gather(*(proxy.stop() for proxy in self.proxies.values()))
+            await self.tunnels.close()
             await asyncio.gather(*(log.close() for log in self._logs.values()))
             self._logs.clear()
 
@@ -171,6 +175,7 @@ class Supervisor:
             self.bus,
             self._factory(slug, loaded.profile, self.store, changed),
             advertise=not self._private,
+            tunnels=self.tunnels,
         )
         if slug not in self._logs:
             self._logs[slug] = TrafficLog(
@@ -187,13 +192,21 @@ class Supervisor:
         old = self.proxies[slug]
         if not loaded.profile.enabled and old.profile.enabled:
             old.revoke_websockets()
-        await old.stop()
-        new = self._create(slug, loaded)
-        new.stats, new.history, new.retention = old.stats, old.history, old.retention
-        if start:
-            await new.start()
-        else:
-            self._announce(slug, "updated")
+        # hold the tunnel open meanwhile: signing in again may need a person
+        hold = old.tunnel.another() if start and old.tunnel else None
+        try:
+            await old.stop()
+            new = self._create(slug, loaded)
+            new.stats, new.history, new.retention = old.stats, old.history, old.retention
+            if start:
+                await new.start()
+                if hold is not None and old.profile.tunnel != loaded.profile.tunnel:
+                    hold.wake()  # the tunnel's own settings changed: worth another go
+            else:
+                self._announce(slug, "updated")
+        finally:
+            if hold is not None:
+                await hold.release()
 
     async def _remove(self, slug: str) -> None:
         await self.proxies[slug].stop()

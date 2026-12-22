@@ -14,6 +14,8 @@ import aiohttp
 
 from prehole import net
 from prehole.profile import Backend, OAuth
+from prehole.tunnel.connector import Route
+from prehole.tunnel.errors import TunnelError
 
 PROBE_TIMEOUT = 9.5
 _REQUEST_TIMEOUT = 5.0
@@ -81,7 +83,7 @@ async def _get_json(session: aiohttp.ClientSession, url: str) -> tuple[int, dict
     async with session.get(
         url,
         headers={"Accept": "application/json"},
-        proxy=net.proxy_for(url),
+        proxy=net.proxy_for_session(session, url),
         allow_redirects=False,
         timeout=aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT),
     ) as response:
@@ -182,12 +184,12 @@ async def _read_metadata(session: aiohttp.ClientSession, issuer: str) -> Endpoin
     raise AuthError(f"{clean(issuer)} does not look like a sign-in provider: {problem}")
 
 
-async def endpoints(oauth: OAuth, backend: Backend) -> Endpoints:
+async def endpoints(oauth: OAuth, backend: Backend, route: Route | None = None) -> Endpoints:
     """The provider's endpoints: discovered from the issuer, with explicit URLs winning."""
     found = Endpoints()
     if oauth.issuer:
         try:
-            async with net.json_session(backend) as session:
+            async with net.json_session(backend, route) as session:
                 found = await _fetch_metadata(session, oauth.issuer)
         except AuthError:
             enough = oauth.token_url and (oauth.authorize_url or oauth.flow != "browser")
@@ -232,7 +234,7 @@ async def _visit(session: aiohttp.ClientSession, url: str, accept: str) -> _Answ
         async with session.get(
             url,
             headers={"Accept": accept},
-            proxy=net.proxy_for(url),
+            proxy=net.proxy_for_session(session, url),
             allow_redirects=False,
             timeout=aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT),
         ) as response:
@@ -428,8 +430,8 @@ async def _classify(session: aiohttp.ClientSession, url: str) -> ProbeResult:
     )
 
 
-async def _probe_once(url: str, backend: Backend) -> ProbeResult:
-    async with net.json_session(backend) as session:
+async def _probe_once(url: str, backend: Backend, route: Route | None) -> ProbeResult:
+    async with net.json_session(backend, route) as session:
         return await _classify(session, url)
 
 
@@ -437,19 +439,23 @@ def _is_tls_error(error: BaseException) -> bool:
     return isinstance(error, (aiohttp.ClientSSLError, ssl.SSLError))
 
 
-async def probe(url: str, backend: Backend) -> ProbeResult:
-    """Find out how a backend wants to be signed in to, given only its URL. Never raises."""
+async def probe(url: str, backend: Backend, route: Route | None = None) -> ProbeResult:
+    """Find out how a backend wants to be signed in to, given only its URL. Never raises.
+
+    With a `route` the backend is looked at from the far side of its tunnel, which the caller
+    should have waited for (`Lease.ready`).
+    """
     tls_error = False
     try:
         async with asyncio.timeout(PROBE_TIMEOUT):
             try:
-                return await _probe_once(url, backend)
+                return await _probe_once(url, backend, route)
             except Exception as error:
                 if not _is_tls_error(error) or not backend.verify_tls:
                     raise
             tls_error = True
             unverified = backend.model_copy(update={"verify_tls": False, "ca_file": ""})
-            result = await _probe_once(url, unverified)
+            result = await _probe_once(url, unverified, route)
             note = (
                 "Its TLS certificate is not trusted here, so this was checked without "
                 "verifying it. Set backend.ca_file to its certificate authority."
@@ -462,6 +468,8 @@ async def probe(url: str, backend: Backend) -> ProbeResult:
             )
     except TimeoutError:
         problem = "it did not answer in time"
+    except TunnelError as error:
+        problem = error.message
     except Exception as error:  # the promise is to never raise
         problem = type(error).__name__
     return ProbeResult(

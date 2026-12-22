@@ -134,6 +134,7 @@ def test_which_shell():
     assert shell.current({"SHELL": r"C:\Program Files\Git\usr\bin\bash.exe"}, "nt") is Shell.bash
     assert shell.current({}, "nt") is Shell.powershell
     assert shell.current({"SHELL": "/bin/tcsh"}, "posix") is Shell.bash
+    assert shell.current({"SHELL": "/usr/bin/pwsh"}, "posix") is Shell.powershell
 
 
 def test_names_no_shell_can_hold_are_left_out():

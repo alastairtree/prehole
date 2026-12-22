@@ -1,6 +1,6 @@
 [project]
 name = "prehole"
-version = "0.3.0"
+version = "0.4.0"
 description = "Local API proxies that handle the hard auth, show you every call, and keep tools on a short leash."
 readme = "README.md"
 license = "BSD-3-Clause"
@@ -24,8 +24,10 @@ classifiers = [
 ]
 dependencies = [
     "aiohttp>=3.12",
+    "asyncssh[bcrypt]>=2.21",
     "cryptography>=45",
     "filelock>=3.18",
+    "ifaddr>=0.2.0",
     "pydantic>=2.11",
     "rich>=14",
     "textual>=8.0",

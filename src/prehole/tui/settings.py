@@ -16,13 +16,16 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.message import Message
 from textual.timer import Timer
 from textual.widget import Widget
-from textual.widgets import Input, Select, Static, TextArea
+from textual.widgets import Button, Input, Select, Static, TextArea
 
 from prehole import DOCS_URL, style
 from prehole.profile import Profile
 from prehole.store import StoreError
+from prehole.tui.stops import ARROWS, Lines, Pick
 from prehole.tui.toggle import Toggle, flat
 from prehole.tui.traffic import clean
+from prehole.tui.tunnel import PasteInput, TunnelPanel
+from prehole.tunnel.command import looks_like_ssh, parse_where
 
 if TYPE_CHECKING:
     from prehole.tui.app import PreholeApp
@@ -216,6 +219,15 @@ GROUPS: list[tuple[str, list[Setting]]] = [
         ],
     ),
     (
+        "send from another machine",
+        [
+            S("tunnel.via", "send from", "me@server, or paste an ssh command; empty: here"),
+            S("tunnel.key_file", "ssh key", "a private key, besides your usual ones"),
+            S("tunnel.jump", "jump through", "machines on the way, like ssh -J"),
+            B("tunnel.sign_in", "sign-in too", "fetch tokens from there as well"),
+        ],
+    ),
+    (
         "headers",
         [
             S(
@@ -364,7 +376,7 @@ class Field(Horizontal):
             control, keys = Toggle(bool(self.value)), SettingsTab.CHOICE_KEYS
         elif s.choices is not None:
             index = next((i for i, c in enumerate(s.choices) if c[1] == self.value), 0)
-            control = Select(
+            control = Pick(
                 [(label, i) for i, (label, _) in enumerate(s.choices)],
                 value=index,
                 allow_blank=False,
@@ -372,11 +384,12 @@ class Field(Horizontal):
             )
             keys = SettingsTab.CHOICE_KEYS
         elif s.kind.lines:
-            control = TextArea(self.shown, soft_wrap=False, tab_behavior="focus", compact=True)
+            control = Lines(self.shown, soft_wrap=False, tab_behavior="focus", compact=True)
             control.disabled = bool(self.locked)
             keys = SettingsTab.LINES_KEYS
         else:
-            control = flat(Input(self.shown, select_on_focus=False))
+            box = PasteInput if s.path == "tunnel.via" else Input
+            control = flat(box(self.shown, select_on_focus=False))
             control.disabled = bool(self.locked)
         control.__dict__["KEYS"] = keys
         yield control
@@ -476,10 +489,13 @@ class SettingsTab(VerticalScroll, can_focus=True):
         dock: bottom; height: 1; width: 1fr; text-align: right; color: {style.MUTED};
     }}
     SettingsTab .field {{ height: auto; min-height: 1; }}
+    SettingsTab #delete-row {{ height: 1; }}
+    SettingsTab #delete-proxy {{ width: auto; color: {style.ROSE}; }}
+    SettingsTab #delete-proxy:focus {{ background: {style.ROSE}; color: {style.BG}; }}
     SettingsTab .label {{ width: 20; color: {style.TEXT}; }}
     SettingsTab .help {{ width: 1fr; height: auto; color: {style.MUTED}; padding-left: 2; }}
     SettingsTab Input, SettingsTab Select {{ width: 40; }}
-    SettingsTab .field:focus-within .label {{ color: {style.AMBER}; }}
+    SettingsTab .field.-at .label {{ color: {style.AMBER}; }}
     SettingsTab SelectCurrent {{ background: {style.PANEL}; }}
     SettingsTab Select:focus > SelectCurrent {{ background: {style.RIM}; background-tint: 0%; }}
     SettingsTab Toggle {{ margin-right: 32; }}
@@ -494,11 +510,13 @@ class SettingsTab(VerticalScroll, can_focus=True):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("k,f1", "docs", "docs for this setting"),
         Binding("ctrl+s", "save", "save this box", show=False),
+        Binding("enter", "screen.step(1)", "into the page", show=False),
+        *ARROWS,
     ]
     KEYS: ClassVar[Keys] = [
-        ("tab", "next setting"),
+        ("←→", "tabs"),
+        ("↑↓", "settings"),
         ("k", "docs"),
-        ("1", "traffic"),
         ("escape", "climb up"),
     ]
     # in a text field `k` is typed, so f1 is the one offered there
@@ -556,15 +574,32 @@ class SettingsTab(VerticalScroll, can_focus=True):
             for setting in settings:
                 value = _get(data, setting.path)
                 yield Field(setting, value, f"profiles/{self.slug}.toml")
+            if section == "tunnel":
+                yield TunnelPanel(self.slug)
+        with Horizontal(classes="group"):
+            yield Static(Text("the end"), classes="title")
+        with Horizontal(id="delete-row"):
+            yield Button(self._delete_label(), id="delete-proxy", compact=True)
+            yield Static(Text("its settings, secrets and sign-in; asks first"), classes="help")
         yield DocsLink("", "settings reference ↗", id="where")
 
     def on_resize(self, event: events.Resize) -> None:
         self.set_class(event.size.width < 100, "narrow")
 
+    def _delete_label(self) -> Text:
+        from prehole.tui.card import shorten
+
+        proxy = self.prehole.supervisor.proxies.get(self.slug)
+        return Text(f"delete {shorten(clean(proxy.profile.name), 40) if proxy else ''} proxy")
+
     def refresh_view(self) -> None:
         data = self._data()
         if data is None:
             return
+        label = self._delete_label()  # it may have been renamed
+        for button in self.query("#delete-proxy").results(Button):
+            if str(button.label) != label.plain:
+                button.label = label
         for field in self.query(Field):
             if field.edited or (field.has_pseudo_class("focus-within") and not field.is_text):
                 continue
@@ -572,6 +607,8 @@ class SettingsTab(VerticalScroll, can_focus=True):
                 continue
             if field.children:  # a field on its way out has nothing to show in
                 field.show(_get(data, field.setting.path))
+        for panel in self.query(TunnelPanel):
+            panel.show()
 
     async def apply(self, field: Field) -> bool:
         """Save one field if it changed; say what is wrong in place if it cannot be."""
@@ -581,6 +618,11 @@ class SettingsTab(VerticalScroll, can_focus=True):
             return True
         try:
             value = field.current()
+            # a pasted ssh command says the key and the jump too
+            where = parse_where(value) if path == "tunnel.via" and value else None
+            command = where is not None and looks_like_ssh(value.strip())
+            if where:
+                value = where.via
             if not field.is_text and value == field.value:
                 return True  # a list saying what it already showed, as it does when built
 
@@ -590,20 +632,33 @@ class SettingsTab(VerticalScroll, can_focus=True):
                 target = data
                 for part in parents:
                     target = target[part]
-                if target[leaf] == value:
-                    return None
+                before = dict(target)
                 target[leaf] = value
+                if where:
+                    if where.via.startswith("socks5:"):
+                        target.update(key_file="", jump="")
+                    if command:  # a whole command says all of it, what it leaves out too
+                        target.update(key_file=where.key_file, jump=where.jump)
+                if target == before:
+                    return None
                 return Profile.model_validate(data)
 
             self.prehole.store.update(self.slug, change)
         except ValidationError as error:
             field.say(f"not saved: {plain(error)}", style.ROSE)
+            self._reveal(field)
             return False
         except (ValueError, StoreError, OSError) as error:
             field.say(f"not saved: {error}", style.ROSE)
+            self._reveal(field)
             return False
         field.saved(value)
+        if where:  # the box may hold the whole command: show what was made of it
+            field.value = None
+            field.show(value)
         await self.prehole.supervisor.refresh()
+        if where:
+            self.refresh_view()
         field.say("✓ saved", style.TEAL)
         field.fading = self.set_timer(2.5, field.rest)
         return True
@@ -632,16 +687,31 @@ class SettingsTab(VerticalScroll, can_focus=True):
 
     def on_descendant_focus(self, event: events.DescendantFocus) -> None:
         if field := self._field_of(event.widget):
+            field.add_class("-at")  # Textual's own :focus-within stays where it was first
             self.last = field
             self._point(field, typing=field.is_text)
+            self._reveal(field)
 
     async def on_descendant_blur(self, event: events.DescendantBlur) -> None:
         if not (field := self._field_of(event.widget)):
             return
+        field.remove_class("-at")
         if self.last is field:
             self._point(field, typing=False)
         if isinstance(event.widget, Input | TextArea):
             await self.apply(field)
+
+    def _reveal(self, field: Field) -> None:
+        """Scroll a field, its help too, clear of the line docked at the bottom."""
+
+        def scroll() -> None:
+            if not field.has_pseudo_class("focus-within") or not (where := self.query("#where")):
+                return
+            under = field.region.bottom - where.first().region.y
+            if under > 0:
+                self.scroll_relative(y=under, animate=False, force=True)
+
+        self.call_after_refresh(scroll)
 
     def _point(self, field: Field, *, typing: bool) -> None:
         """Say in the corner what the setting is called in the file, and where to read on."""
@@ -658,6 +728,11 @@ class SettingsTab(VerticalScroll, can_focus=True):
 
     def action_docs(self) -> None:
         self.open_docs(anchor_of(self.last.setting.path) if self.last else "")
+
+    def on_button_pressed(self) -> None:
+        from prehole.tui.card import remove
+
+        remove(self.prehole, self.slug)
 
     def on_docs_link_asked(self, event: DocsLink.Asked) -> None:
         self.open_docs(event.fragment)

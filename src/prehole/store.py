@@ -35,6 +35,7 @@ from prehole.profile import (
     OAuth,
     Policy,
     Profile,
+    Tunnel,
     slugify,
 )
 from prehole.recipes import RECIPES, client_templates
@@ -121,6 +122,16 @@ def import_warnings(profile: Profile) -> list[str]:
         warnings.append("It does not check the backend's TLS certificate.")
     if profile.backend.ca_file:
         warnings.append(f"It trusts an extra certificate file: {profile.backend.ca_file}.")
+    if via := profile.tunnel.via:
+        if via.startswith("socks5:"):
+            warnings.append(f"Requests go through the SOCKS proxy at {via.partition('//')[2]}.")
+        else:
+            hops = f", by way of {profile.tunnel.jump}" if profile.tunnel.jump else ""
+            warnings.append(f"Requests leave from {via}, over ssh{hops}.")
+        if profile.tunnel.key_file:
+            warnings.append(f"It signs in with your private key file {profile.tunnel.key_file}.")
+        if profile.tunnel.sign_in:
+            warnings.append("Token requests, with their secrets, go through the tunnel too.")
     if profile.listen.external:
         warnings.append("It accepts connections from other machines.")
     if profile.local_auth.mode == "none":
@@ -258,6 +269,7 @@ def _short(profile: Profile) -> dict[str, Any]:
         "policy": Policy,
         "backend": Backend,
         "logging": Logging,
+        "tunnel": Tunnel,
         "client": Client,
         "oauth": OAuth,
     }
