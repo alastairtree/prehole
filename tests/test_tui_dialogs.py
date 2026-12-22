@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import socket
 import webbrowser
+import zlib
 from contextlib import asynccontextmanager
 
 import aiohttp
@@ -217,3 +219,27 @@ async def test_sign_in_without_a_browser_for_client_credentials(store, idp):
         answer = await show(app, pilot, SignIn(slug))
         assert await answer is True
     assert store.secrets(slug).token
+
+
+async def test_an_import_with_hidden_characters_is_refused(store):
+    link = 'url = "https://x"\n[backend]\nca_file = "/x\\u001b]52;c;aGk=\\u0007.pem"'
+    async with running(store) as (app, pilot):
+        await show(app, pilot, ImportProfile())
+        packed = base64.urlsafe_b64encode(zlib.compress(link.encode())).decode()
+        app.screen.query_one("#source", Input).value = f"prehole:{packed}"
+        await pilot.pause()
+        said = text(app, "#summary")
+        assert "control characters" in said
+        assert "\x1b" not in said
+        await pilot.press("enter")
+        assert not store.slugs()
+
+
+async def test_dialogs_draw_outside_text_harmlessly(store):
+    bad = "[/red] \x1b[31m \u202egpj"
+    async with running(store) as (app, pilot):
+        await show(app, pilot, Confirm(bad, bad, bad))
+        shown = [str(w.render()) for w in app.screen.query("Static, Button")]
+        shown.append(str(app.screen.query_one(".dialog").border_title))
+        assert all("\x1b" not in s and "\u202e" not in s for s in shown)
+        assert "[/red]" in shown[-1]

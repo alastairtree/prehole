@@ -20,7 +20,7 @@ from prehole.auth.base import AuthState, AuthStatus, SignInRequired
 from prehole.auth.discovery import AuthError
 from prehole.auth.oauth import logout
 from prehole.secrets import Secrets
-from prehole.store import placeholders
+from prehole.store import StoreError, placeholders
 from prehole.tui.base import every
 from prehole.tui.dialogs import Confirm
 from prehole.tui.traffic import clean
@@ -80,6 +80,8 @@ class SignInTab(VerticalScroll, can_focus=True):
         self.slug = slug
         self.KEYS: Keys = self.OTHER_KEYS
         self.status: AuthStatus | None = None
+        self._boxes: dict[str, Input] = {}  # by secret name
+        self._made = 0
 
     @property
     def prehole(self) -> PreholeApp:
@@ -97,11 +99,32 @@ class SignInTab(VerticalScroll, can_focus=True):
     def compose(self) -> ComposeResult:
         card = Static(id="card", classes="box")
         yield card
-        for number, name in enumerate(self._names()):
-            box = Input(password=True, id=f"secret-{number}", name=name)
-            box.border_title = Content(f" new value for {clean(name)} ")
-            box.__dict__["KEYS"] = self.INPUT_KEYS
-            yield box
+        self._boxes = {name: self._box(name) for name in self._names()}
+        yield from self._boxes.values()
+
+    def _box(self, name: str) -> Input:
+        box = Input(password=True, id=f"secret-{self._made}", name=name)
+        self._made += 1
+        box.border_title = Content(f" new value for {clean(name)} ")
+        box.__dict__["KEYS"] = self.INPUT_KEYS
+        return box
+
+    def _sync_boxes(self) -> None:
+        """One box for each secret the headers name now, keeping what is typed in the others."""
+        names = self._names()
+        if names == sorted(self._boxes):
+            return
+        for name in set(self._boxes) - set(names):
+            box = self._boxes.pop(name)
+            if box.has_focus:
+                self.focus()
+            box.remove()
+        previous: Widget = self.query_one("#card")
+        for name in names:
+            if name not in self._boxes:
+                self._boxes[name] = self._box(name)
+                self.mount(self._boxes[name], after=previous)
+            previous = self._boxes[name]
 
     def on_mount(self) -> None:
         self.refresh_view()
@@ -111,6 +134,7 @@ class SignInTab(VerticalScroll, can_focus=True):
         proxy = self.prehole.supervisor.proxies.get(self.slug)
         if proxy is None or not self.query("#card"):
             return
+        self._sync_boxes()
         card = self.query_one("#card", Static)
         profile = proxy.profile
         if profile.oauth is None:
@@ -177,6 +201,11 @@ class SignInTab(VerticalScroll, can_focus=True):
         out.rstrip()
         return out
 
+    def save_pending(self) -> str | None:
+        """A typed secret is only saved when submitted, so say which one is waiting."""
+        name = next((name for name, box in self._boxes.items() if box.value), None)
+        return None if name is None else f"a new value for {clean(name)} is not saved yet."
+
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         name, value = event.input.name, event.value
         if not name or not value:
@@ -185,7 +214,15 @@ class SignInTab(VerticalScroll, can_focus=True):
         def change(secrets: Secrets) -> None:
             secrets.values = {**secrets.values, name: value}
 
-        self.prehole.store.update_secrets(self.slug, change)
+        store = self.prehole.store
+        try:
+            store.load(self.slug)
+            with store.secrets_lock(self.slug):
+                store.load(self.slug)  # a removed profile must not get a secrets file back
+                store.update_secrets(self.slug, change)
+        except (StoreError, OSError) as error:
+            self.notify(clean(str(error)), markup=False, severity="error")
+            return
         event.input.value = ""
         await self.prehole.supervisor.refresh()
         self.refresh_view()
@@ -208,7 +245,7 @@ class SignInTab(VerticalScroll, can_focus=True):
         try:
             # telling it the backend refused the current token is how it is asked for a new one
             changed = await authenticator.rejected(await authenticator.headers())
-        except (SignInRequired, AuthError, OSError) as error:
+        except (SignInRequired, AuthError, StoreError, OSError) as error:
             self.notify(clean(str(error)), markup=False, severity="warning")
         else:
             said = "token refreshed" if changed else "the token was refreshed just now"
@@ -222,7 +259,11 @@ class SignInTab(VerticalScroll, can_focus=True):
         async def answer(yes: bool | None) -> None:
             if not yes:
                 return
-            await logout(self.slug, self.prehole.store)
+            try:
+                await logout(self.slug, self.prehole.store)
+            except (StoreError, OSError) as error:
+                self.notify(clean(str(error)), markup=False, severity="error")
+                return
             await self.prehole.supervisor.refresh()
             self.refresh_view()
             self.notify("signed out", timeout=2)

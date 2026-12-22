@@ -206,6 +206,9 @@ class Field(Horizontal):
         super().__init__(classes="field")
         self.setting = setting
         self.value = value
+        self.shown = ""  # what a text box was last given
+        if setting.choices is None and not setting.switch:
+            self.shown = clean(setting.kind.show(value))
 
     def compose(self) -> ComposeResult:
         s = self.setting
@@ -222,7 +225,7 @@ class Field(Horizontal):
                 compact=True,
             )
         else:
-            control = flat(Input(clean(s.kind.show(self.value)), select_on_focus=False))
+            control = flat(Input(self.shown, select_on_focus=False))
         control.__dict__["KEYS"] = SettingsTab.FIELD_KEYS
         yield control
         yield Static(Text(s.help), classes="help")
@@ -246,7 +249,13 @@ class Field(Horizontal):
                 index = next((i for i, c in enumerate(s.choices) if c[1] == value), 0)
                 self.query_one(Select).value = index
             else:
-                self.query_one(Input).value = clean(s.kind.show(value))
+                self.shown = self.query_one(Input).value = clean(s.kind.show(value))
+
+    @property
+    def edited(self) -> bool:
+        """Whether a text box holds something the person typed and has not saved."""
+        boxes = self.query(Input)
+        return bool(boxes) and self.setting.choices is None and boxes.first().value != self.shown
 
     def current(self) -> Any:
         s = self.setting
@@ -254,9 +263,7 @@ class Field(Horizontal):
             return self.query_one(Toggle).value
         if s.choices is not None:
             return s.choices[cast("int", self.query_one(Select).value)][1]
-        text = self.query_one(Input).value
-        # an untouched box keeps the value exactly, whatever the box could not show
-        return self.value if text == clean(s.kind.show(self.value)) else s.kind.read(text)
+        return s.kind.read(self.query_one(Input).value)
 
 
 def _get(data: dict[str, Any], path: str) -> Any:
@@ -332,7 +339,7 @@ class SettingsTab(VerticalScroll, can_focus=True):
         if data is None:
             return
         for field in self.query(Field):
-            if field.has_pseudo_class("focus-within"):
+            if field.edited or (field.has_pseudo_class("focus-within") and not field.query(Input)):
                 continue
             if field.setting.path.startswith("oauth.") and data.get("oauth") is None:
                 continue
@@ -341,21 +348,26 @@ class SettingsTab(VerticalScroll, can_focus=True):
 
     async def apply(self, field: Field) -> bool:
         """Save one field if it changed; say what is wrong in place if it cannot be."""
-        store, path = self.prehole.store, field.setting.path
+        path = field.setting.path
+        text_box = field.setting.choices is None and not field.setting.switch
+        if text_box and not field.edited:
+            field.rest()  # an untouched box must not undo a change made elsewhere
+            return True
         try:
             value = field.current()
-            data = store.load(self.slug).model_dump(by_alias=True)
-            *parents, leaf = path.split(".")
-            target = data
-            for part in parents:
-                target = target[part]
-            if target[leaf] == value:
-                field.value = value
-                field.rest()
-                return True
-            target[leaf] = value
-            profile = Profile.model_validate(data)
-            store.save(self.slug, profile)
+
+            def change(profile: Profile) -> Profile | None:
+                data = profile.model_dump(by_alias=True)
+                *parents, leaf = path.split(".")
+                target = data
+                for part in parents:
+                    target = target[part]
+                if target[leaf] == value:
+                    return None
+                target[leaf] = value
+                return Profile.model_validate(data)
+
+            self.prehole.store.update(self.slug, change)
         except ValidationError as error:
             field.say(f"not saved: {plain(error)}", style.ROSE)
             return False
@@ -363,10 +375,19 @@ class SettingsTab(VerticalScroll, can_focus=True):
             field.say(f"not saved: {error}", style.ROSE)
             return False
         field.value = value
+        if text_box:
+            field.shown = field.query_one(Input).value
         await self.prehole.supervisor.refresh()
         field.say("✓ saved", style.TEAL)
         self.set_timer(2.5, field.rest)
         return True
+
+    async def save_pending(self) -> str | None:
+        """Save what was typed and not yet saved; say what could not be."""
+        for field in self.query(Field):
+            if field.edited and not await self.apply(field):
+                return f"{field.setting.label} has a value that could not be saved."
+        return None
 
     def _field_of(self, widget: Widget) -> Field | None:
         return next((n for n in widget.ancestors_with_self if isinstance(n, Field)), None)

@@ -123,6 +123,7 @@ class Dig(DepthScreen):
         super().__init__()
         self.slug = slug
         self.first_tab = tab if tab in TABS else "traffic"
+        self._gone = False
 
     @property
     def proxy(self) -> ProxyServer | None:
@@ -159,8 +160,18 @@ class Dig(DepthScreen):
         self.set_class(self.size.height < 30, "short")
 
     def _show(self) -> None:
-        if proxy := self.proxy:
+        # a screen popped while it was being built has only some of its parts
+        if (proxy := self.proxy) and self.query(Lane):
             self.query_one(Mouth).show(proxy)
+
+    def _fall_out(self) -> None:
+        """Climb to the surface, with any dialog above, once the proxy is no more."""
+        stack = self.app.screen_stack
+        if self not in stack:
+            return
+        self.notify("that hole was filled in elsewhere", timeout=4)
+        for _ in range(len(stack) - stack.index(self)):
+            self.app.pop_screen()
 
     # -- tabs
 
@@ -172,6 +183,8 @@ class Dig(DepthScreen):
         return self.query_one(f"#{self.tab}", TabPane).children[0]
 
     def _focus_tab(self) -> None:
+        if not self.query("TabPane > *"):
+            return
         self.set_focus(self._pane().primary())
         self.refresh_keys()
 
@@ -181,6 +194,8 @@ class Dig(DepthScreen):
         self.call_after_refresh(self._focus_tab)
 
     def on_tabbed_content_tab_activated(self) -> None:
+        if not self.query("TabPane > *"):
+            return
         pane = self._pane()
         if refresh := getattr(pane, "refresh_view", None):
             refresh()
@@ -224,6 +239,9 @@ class Dig(DepthScreen):
             self.query_one(TrafficTab).arrived(list(arrived.values()))
         if changed:
             if self.proxy is None:
+                if not self._gone:
+                    self._gone = True
+                    self.call_after_refresh(self._fall_out)
                 return
             self._show()
             for kind in (ConnectTab, SignInTab, RulesTab, SettingsTab):

@@ -44,6 +44,8 @@ SHARE_PREFIX = "prehole:"
 MAX_IMPORT_BYTES = 256 * 1024
 
 PLACEHOLDER_RE = re.compile(r"\{(secret|env):([^{}]+)\}")
+# control characters and the marks that reorder text: a terminal would act on them when shown
+_HIDDEN_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
 _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
@@ -180,6 +182,26 @@ def _check_literals(profile: Profile) -> None:
                 f"The {name} header holds a typed-in value: move it to a secret "
                 "({secret:NAME}) before sharing."
             )
+
+
+def _check_characters(data: object) -> None:
+    """Refuse hidden characters in any key or string, however deep."""
+    todo: list[tuple[object, tuple[str, ...]]] = [(data, ())]
+    while todo:
+        value, path = todo.pop()
+        if isinstance(value, dict):
+            for key, item in value.items():
+                todo += [(key, ()), (item, (*path, key)[:4])]
+        elif isinstance(value, list):
+            todo += [(item, path) for item in value]
+        elif isinstance(value, str):
+            # notes are prose; a client.env value with a line break is left out anyway
+            lines = path == ("notes",) or (len(path) == 3 and path[:2] == ("client", "env"))
+            if set(_HIDDEN_RE.findall(value)) - (set("\n\t") if lines else set()):
+                raise StoreError(
+                    "The imported profile has control characters or hidden direction marks "
+                    "in it, which could disguise what it does."
+                )
 
 
 def _describe(error: ValidationError, *, secret: bool = False) -> str:
@@ -396,6 +418,22 @@ class Store:
 
     # -- secrets
 
+    def update(self, slug: str, change: Callable[[Profile], Profile | None]) -> Profile:
+        """Read, change and write back, with no one else in between; None changes nothing."""
+        self._existing(slug)  # a profile that is gone leaves no lock behind
+        # not the lock of the secrets: a token refresh holds that one while it is on the network
+        path = self.home.profiles / f".{slug}.toml.lock"
+        lock = self._locks.setdefault(str(path), filelock.FileLock(path, timeout=5, mode=0o600))
+        try:
+            with lock:
+                profile = self.load(slug)
+                if (changed := change(profile)) is None:
+                    return profile
+                self.save(slug, changed)
+                return changed
+        except filelock.Timeout:
+            raise StoreError(f"{slug} is being changed by another program: try again.") from None
+
     def secrets_lock(self, slug: str) -> filelock.FileLock:
         """One lock object per slug, so a thread that holds it can take it again."""
         path = self.home.secrets / f"{slug}.lock"
@@ -458,9 +496,12 @@ class Store:
         """Change the friendly name. The slug, and so the files, stay."""
         if not name.strip():
             raise StoreError("A profile needs a name.")
-        profile = self.load(slug)
-        profile.name = name.strip()
-        self.save(slug, profile)
+
+        def change(profile: Profile) -> Profile:
+            profile.name = name.strip()
+            return profile
+
+        self.update(slug, change)
 
     def free_port(self) -> int:
         used: set[int] = set()
@@ -529,6 +570,7 @@ class Store:
             data = tomllib.loads(text)
         except Exception:
             raise StoreError("That is not a prehole profile (it is not valid TOML).") from None
+        _check_characters(data)
         # before validation, which compiles them
         policy = data.get("policy")
         for rules in policy.values() if isinstance(policy, dict) else ():
@@ -542,8 +584,6 @@ class Store:
         profile = _validate(data, "The imported profile")
         if profile.oauth:
             _check_oauth_hosts(profile.oauth)
-        if _CONTROL_RE.search(profile.name) or _CONTROL_RE.search(profile.url):
-            raise StoreError("The imported profile has control characters in its name or URL.")
         env = profile.client.env
         refused = {key: why for key, value in env.items() if (why := _env_refusal(key, value))}
         profile.client.env = {key: value for key, value in env.items() if key not in refused}

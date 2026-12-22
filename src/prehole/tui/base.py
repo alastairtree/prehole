@@ -13,6 +13,7 @@ from textual.reactive import reactive
 from textual.screen import Screen
 from textual.timer import Timer
 from textual.widget import Widget
+from textual.widgets import Input, TextArea
 
 from prehole.engine.events import Event
 from prehole.engine.server import ProxyState
@@ -67,6 +68,8 @@ class KeyBar(Widget):
         "slash": "/",
         "delete": "del",
     }
+    ARROWS: ClassVar[dict[str, str]] = {"↑": "up", "↓": "down"}
+    RANGES: ClassVar[set[str]] = {"1-5"}  # several keys, so no one thing a click could do
 
     def render(self) -> Text:
         out = Text(no_wrap=True, overflow="ellipsis")
@@ -76,8 +79,15 @@ class KeyBar(Widget):
         gap = "   " if roomy <= self.content_size.width else "  "
         for label, does, key in words:
             start = out.cell_len
-            out.append(label, f"bold {AMBER}").append(f" {does}", MUTED)
-            self._spans.append((range(start, out.cell_len), key))
+            out.append(label, MUTED if key in self.RANGES else f"bold {AMBER}")
+            out.append(f" {does}", MUTED)
+            if key == "↑↓":  # each arrow is its own button; the word after them goes down
+                self._spans += [
+                    (range(start + i, start + i + 1), self.ARROWS[a]) for i, a in enumerate(key)
+                ]
+                self._spans.append((range(start + len(key), out.cell_len), "down"))
+            elif key not in self.RANGES:
+                self._spans.append((range(start, out.cell_len), key))
             out.append(gap)
         return out
 
@@ -135,6 +145,9 @@ class DepthScreen(Screen[None]):
     def on_descendant_focus(self) -> None:
         self.refresh_keys()
 
+    def on_descendant_blur(self) -> None:
+        self.call_after_refresh(self.refresh_keys)
+
     def keys_now(self) -> Keys:
         """Keys to show. A focused widget (or its parents) with KEYS of its own wins."""
         node = self.focused
@@ -146,8 +159,11 @@ class DepthScreen(Screen[None]):
         return list(self.KEYS)
 
     def refresh_keys(self) -> None:
+        # in a text field `?` is typed, so it is not offered
+        typing = isinstance(self.focused, Input | TextArea)
+        more = () if typing else (("question_mark", "more"),)
         for bar in self.query(KeyBar):
-            bar.keys = (*self.keys_now(), ("question_mark", "more"))
+            bar.keys = (*self.keys_now(), *more)
 
     def refresh_bar(self) -> None:
         for bar in self.query(DepthBar):

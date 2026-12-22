@@ -15,6 +15,7 @@ from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
+from textual.cache import LRUCache
 from textual.containers import Vertical
 from textual.geometry import Size
 from textual.message import Message
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 
 Source = Exchange | AccessEntry
 CAP = 1000
+_EVERY = 0.2  # seconds between redraws of the live table, however fast requests come
 _CLASS = re.compile(r"[1-5]xx")
 
 
@@ -191,6 +193,23 @@ def key_of(item: Source) -> int:
     return item.id if isinstance(item, Exchange) else id(item)
 
 
+def state_of(item: Source) -> tuple[object, ...]:
+    """What can still change about how a row looks."""
+    if not isinstance(item, Exchange):
+        return ()
+    return (
+        item.status,
+        item.done,
+        item.duration_ms,
+        item.response_body.size,
+        item.verdict,
+        item.note,
+        item.retried,
+        item.messages_in,
+        item.messages_out,
+    )
+
+
 class TrafficList(ScrollView, can_focus=True):
     """Rows of traffic, newest at the bottom; draws only what is on screen."""
 
@@ -221,39 +240,64 @@ class TrafficList(ScrollView, can_focus=True):
         self.note_width = MIN_NOTE
         self.KEYS: Keys = []
         self._keys: set[int] = set()
+        self._shown_keys: set[int] = set()
+        self._strips: LRUCache[tuple[object, ...], Strip] = LRUCache(256)
 
     # -- contents
 
     def add(self, batch: Iterable[Source]) -> None:
         """Take in new items; known ones are only redrawn, as they update in place."""
+        current, before, top = self.current, self.cursor, self.scroll_offset.y
+        fresh: list[Source] = []
+        moved = False  # an update took a known item into or out of the filter
         for item in batch:
             key = key_of(item)
             if key not in self._keys:
                 self._keys.add(key)
-                self.items.append(item)
-        for gone in self.items[:-CAP]:
-            self._keys.discard(key_of(gone))
+                fresh.append(item)
+            elif self.words and matches(item, self.words) != (key in self._shown_keys):
+                moved = True
+        self.items += fresh
+        gone = {key_of(item) for item in self.items[:-CAP]}
+        self._keys -= gone
         del self.items[:-CAP]
-        self._relist()
+        if moved:
+            self._match()
+        else:
+            added = [i for i in fresh if not self.words or matches(i, self.words)]
+            self.shown += added
+            self._shown_keys.update(map(key_of, added))
+            # the oldest go first, and what is shown is in the same order
+            drop = 0
+            while drop < len(self.shown) and key_of(self.shown[drop]) in gone:
+                drop += 1
+            del self.shown[:drop]
+            self._shown_keys -= gone
+        self._settle(current, before, top)
 
     def load(self, items: Iterable[Source]) -> None:
-        self.items, self.shown, self._keys = [], [], set()
+        self.items, self.shown, self._keys, self._shown_keys = [], [], set(), set()
+        self._strips.clear()  # entries from a log are known by identity, which can come again
         self.cursor, self.follow = 0, True
         self.add(items)
 
     def filter(self, words: list[str]) -> None:
+        current, before, top = self.current, self.cursor, self.scroll_offset.y
         self.words = words
-        self._relist()
+        self._match()
+        self._settle(current, before, top)
 
     @property
     def current(self) -> Source | None:
         return self.shown[self.cursor] if 0 <= self.cursor < len(self.shown) else None
 
-    def _relist(self) -> None:
-        """Rebuild what is shown, keeping the cursor on the row the person put it on."""
-        current, before, top = self.current, self.cursor, self.scroll_offset.y
+    def _match(self) -> None:
         words = self.words
         self.shown = [i for i in self.items if matches(i, words)] if words else list(self.items)
+        self._shown_keys = set(map(key_of, self.shown))
+
+    def _settle(self, current: Source | None, before: int, top: int) -> None:
+        """Fit the view to what is shown, keeping the cursor on the row the person put it on."""
         longest = max([self.note_width, *(len(note_of(i)[0]) for i in self.shown[-60:])])
         if longest != self.note_width:
             self.note_width = longest
@@ -301,8 +345,9 @@ class TrafficList(ScrollView, can_focus=True):
         self._goto(len(self.shown) - 1 if where < 0 else where)
 
     def follow_again(self) -> None:
+        current, before, top = self.current, self.cursor, self.scroll_offset.y
         self.follow = True
-        self._relist()
+        self._settle(current, before, top)
 
     def action_open(self) -> None:
         if (item := self.current) is not None:
@@ -345,17 +390,28 @@ class TrafficList(ScrollView, can_focus=True):
             out.truncate(width, overflow="ellipsis")
             out.pad_left(max(0, (width - out.cell_len) // 2))
         elif index < len(self.shown):
-            out = row(self.shown[index], Columns(width, self.note_width))
-            if index == self.cursor:
-                out.pad_right(max(0, width - out.cell_len))
-                out.stylize(Style(bgcolor=style.RIM if self.has_focus else style.PANEL))
-                if self.has_focus:
-                    edge = Text("▌", Style(color=style.AMBER, bgcolor=style.RIM), end="")
-                    out = edge + out[1:]
+            return self._row(self.shown[index], width, index == self.cursor, base)
         else:
             return Strip.blank(width, base)
         strip = Strip(list(out.render(self.app.console)))
         return strip.adjust_cell_length(width, Style()).apply_style(base)
+
+    def _row(self, item: Source, width: int, at_cursor: bool, base: Style) -> Strip:
+        marked = (at_cursor, at_cursor and self.has_focus)
+        key = (key_of(item), state_of(item), width, self.note_width, marked, base)
+        if (cached := self._strips.get(key)) is not None:
+            return cached
+        out = row(item, Columns(width, self.note_width))
+        if at_cursor:
+            out.pad_right(max(0, width - out.cell_len))
+            out.stylize(Style(bgcolor=style.RIM if self.has_focus else style.PANEL))
+            if self.has_focus:
+                edge = Text("▌", Style(color=style.AMBER, bgcolor=style.RIM), end="")
+                out = edge + out[1:]
+        strip = Strip(list(out.render(self.app.console)))
+        strip = strip.adjust_cell_length(width, Style()).apply_style(base)
+        self._strips[key] = strip
+        return strip
 
 
 class Heading(Widget):
@@ -441,6 +497,8 @@ class TrafficTab(Vertical):
         self.slug = slug
         self.day: date | None = None
         self._loading = False
+        self._waiting: list[Exchange] = []
+        self._drawn = 0.0
 
     @property
     def prehole(self) -> PreholeApp:
@@ -459,9 +517,12 @@ class TrafficTab(Vertical):
         yield TrafficList()
 
     def on_mount(self) -> None:
+        if not self.query(TrafficList):
+            return  # popped while being built
         self.table.KEYS = self.LIVE_KEYS
         self.go_live()
         every(self, 0.5, self._tick)
+        every(self, _EVERY, self._flush)
 
     def primary(self) -> Widget:
         return self.table
@@ -470,6 +531,7 @@ class TrafficTab(Vertical):
 
     def go_live(self) -> None:
         self.day, self._loading = None, False
+        self._waiting.clear()  # the history holds them already
         table = self.table
         table.KEYS = self.LIVE_KEYS
         proxy = self.prehole.supervisor.proxies.get(self.slug)
@@ -494,18 +556,32 @@ class TrafficTab(Vertical):
         self.summarise()
         cast("DepthScreen", self.screen).refresh_keys()
         store = self.prehole.store
-        entries = await asyncio.to_thread(reader.access_entries, store.home, self.slug, day, CAP)
+        nothing = "no requests in the log for that day"
+        try:
+            entries = await asyncio.to_thread(
+                reader.access_entries, store.home, self.slug, day, CAP
+            )
+        except OSError:
+            entries, nothing = [], "the log for that day cannot be read"
         if self.day != day:
             return
         self._loading = False
-        table.empty = Text("no requests in the log for that day", style.MUTED)
+        table.empty = Text(nothing, style.MUTED)
         table.load(entries)
         self.summarise()
         self.prehole.found("history")
 
     def arrived(self, exchanges: list[Exchange]) -> None:
-        if self.day is None and exchanges:
-            self.table.add(exchanges)
+        if self.day is None:
+            self._waiting += exchanges
+            if time.monotonic() - self._drawn >= _EVERY:
+                self._flush()
+
+    def _flush(self) -> None:
+        if self.day is None and self._waiting:
+            batch, self._waiting = self._waiting, []
+            self._drawn = time.monotonic()
+            self.table.add(batch)
             self.summarise()
 
     def _tick(self) -> None:
@@ -545,7 +621,7 @@ class TrafficTab(Vertical):
             line = found.append_text(line)
         if not line:
             line.append("waiting for the first request", style.MUTED)
-        self.query_one("#summary", Static).update(line)
+        self.query_one("#summary", Static).update(line, layout=False)  # one line, always
         if not table.shown and table.words and table.items:
             table.empty = Text("nothing matches", style.MUTED)
 
@@ -568,7 +644,11 @@ class TrafficTab(Vertical):
         self.table.focus()
 
     def action_history(self) -> None:
-        days = reader.days(self.prehole.store.home, self.slug)
+        try:
+            days = reader.days(self.prehole.store.home, self.slug)
+        except OSError:
+            self.notify("the logs cannot be read", severity="warning")
+            return
 
         async def chosen(day: date | str | None) -> None:
             if isinstance(day, date):
@@ -606,9 +686,12 @@ class TrafficTab(Vertical):
         item: object = event.item
         if isinstance(event.item, AccessEntry):
             started = time.monotonic()
-            found = await asyncio.to_thread(
-                reader.find_har_entry, self.prehole.store.home, self.slug, event.item
-            )
+            try:
+                found = await asyncio.to_thread(
+                    reader.find_har_entry, self.prehole.store.home, self.slug, event.item
+                )
+            except OSError:
+                found = None
             item = found or event.item
             if time.monotonic() - started > 5:
                 return  # the person has long moved on

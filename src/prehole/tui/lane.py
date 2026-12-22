@@ -16,6 +16,7 @@ from textual.strip import Strip
 from textual.widget import Widget
 
 from prehole.style import AMBER, MUTED, RIM, ROSE
+from prehole.tui.base import every
 
 
 class _Leg(Enum):
@@ -49,7 +50,8 @@ class Lane(Widget):
         self._runners: deque[_Runner] = deque(maxlen=self.MAX_RUNNERS)
 
     def on_mount(self) -> None:
-        self._timer = self.set_interval(1 / self.FPS, self._tick, pause=True)
+        self._timer = every(self, 1 / self.FPS, self._tick)
+        self._timer.pause()
 
     def set_motion(self, on: bool) -> None:
         self.motion = on
@@ -88,8 +90,10 @@ class Lane(Widget):
             if runner.refused or runner.answer:
                 runner.leg = _Leg.BACK
                 runner.colour = ROSE if runner.refused else runner.answer
-        while self._runners and self._runners[0].at < 0:
-            self._runners.popleft()
+        # not only from the front: an old request still waiting must not keep the gone ones
+        home = [r for r in self._runners if r.at < 0]
+        for runner in home:
+            self._runners.remove(runner)
         self.refresh()
 
     def _tick(self) -> None:

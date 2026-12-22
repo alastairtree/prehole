@@ -17,7 +17,7 @@ client ──> listener ──> host check ──> local auth ──> policy ─
 | Module | What it does |
 | --- | --- |
 | `profile.py`, `secrets.py`, `paths.py` | The data: a shareable profile, its private half, and where they live |
-| `store.py` | Loads, saves, duplicates, exports and imports profiles and secrets |
+| `store.py` | Loads, saves, duplicates, exports and imports profiles and secrets. To change a profile use `Store.update`, which keeps others out meanwhile |
 | `shell.py` | Quoting and assignments for bash, zsh, fish and PowerShell: everything prehole offers to paste |
 | `recipes.py` | Ready-made starting points for well-known APIs. The only product-specific code |
 | `engine/policy.py` | Path checks and allow/deny/read-only rules |

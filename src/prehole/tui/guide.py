@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import ClassVar
 
 from rich.table import Table
@@ -55,20 +56,29 @@ def _title(node: DOMNode) -> str:
     return {"proxy card": "this proxy", "broken card": "this file"}.get(words, f"in {words}")
 
 
-def keys_of(node: DOMNode) -> Keys:
-    """The keys prehole's own classes bind on a node, one row per action."""
-    rows: dict[str, tuple[list[str], str]] = {}
+def bound(node: DOMNode) -> Iterator[Binding]:
+    """The described bindings prehole's own classes put on a node, one per action."""
+    seen: set[str] = set()
     for cls in type(node).__mro__:
         if not cls.__module__.startswith("prehole"):
             continue
         for binding in cls.__dict__.get("BINDINGS", ()):
             if not isinstance(binding, Binding):
                 binding = Binding(*binding)
-            if not binding.description or binding.action == "start":
+            if not binding.description or binding.action == "start" or binding.action in seen:
                 continue
-            keys = [_NAMES.get(k.strip(), k.strip()) for k in binding.key.split(",")]
-            rows.setdefault(binding.action, (keys, binding.description))
-    return [(" ".join(keys), what) for keys, what in rows.values()]
+            seen.add(binding.action)
+            yield binding
+
+
+def key_names(binding: Binding) -> str:
+    """The keys of a binding as they are written on screen."""
+    return " ".join(_NAMES.get(k.strip(), k.strip()) for k in binding.key.split(","))
+
+
+def keys_of(node: DOMNode) -> Keys:
+    """The keys prehole's own classes bind on a node, one row per action."""
+    return [(key_names(b), b.description) for b in bound(node)]
 
 
 class Guide(ModalScreen[None]):

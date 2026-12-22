@@ -107,7 +107,7 @@ RECIPES: dict[str, Recipe] = {
         Recipe(
             key="custom",
             title="Any API",
-            blurb="Pass requests to any API, and see and limit what is sent.",
+            blurb="See and limit what is sent to any API.",
             url_hint="https://api.example.com",
             setup_hint="Nothing to set up. Add headers to the profile if the API needs them.",
             icon="◇",
@@ -125,7 +125,7 @@ RECIPES: dict[str, Recipe] = {
         Recipe(
             key="bearer",
             title="Bearer token",
-            blurb="An API that takes `Authorization: Bearer <token>`.",
+            blurb="An API that takes a bearer token.",
             url_hint="https://api.example.com",
             setup_hint="Create a token in the service's settings.",
             icon="▸",
@@ -135,7 +135,7 @@ RECIPES: dict[str, Recipe] = {
         Recipe(
             key="oidc",
             title="OpenID Connect",
-            blurb="An API behind single sign-on (OAuth 2 / OpenID Connect).",
+            blurb="An API behind single sign-on.",
             url_hint="https://api.example.com",
             setup_hint=(
                 "Register a public client (PKCE) with your identity provider, id `prehole`, "
@@ -160,7 +160,7 @@ RECIPES: dict[str, Recipe] = {
         Recipe(
             key="openai",
             title="OpenAI",
-            blurb="The OpenAI API, without handing your key to tools.",
+            blurb="OpenAI, without handing tools your key.",
             url_hint="https://api.openai.com",
             url="https://api.openai.com",
             setup_hint="Create an API key at platform.openai.com.",
@@ -177,7 +177,7 @@ RECIPES: dict[str, Recipe] = {
         Recipe(
             key="anthropic",
             title="Anthropic",
-            blurb="The Anthropic API, without handing your key to tools.",
+            blurb="Anthropic, without handing tools your key.",
             url_hint="https://api.anthropic.com",
             url="https://api.anthropic.com",
             setup_hint="Create an API key in the Anthropic console.",

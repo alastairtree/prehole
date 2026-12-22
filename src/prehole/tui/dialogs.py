@@ -14,7 +14,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.color import Color
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.markup import escape
+from textual.content import Content
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Static
 from textual.worker import Worker, WorkerCancelled, WorkerFailed
@@ -26,6 +26,7 @@ from prehole.auth.oauth import secrets_locked
 from prehole.profile import Profile
 from prehole.secrets import Secrets, Token
 from prehole.store import MAX_IMPORT_BYTES, SHARE_PREFIX, StoreError, import_warnings
+from prehole.tui.traffic import clean
 
 if TYPE_CHECKING:
     from prehole.tui.app import PreholeApp
@@ -103,7 +104,7 @@ class Dialog(ModalScreen[Result], Generic[Result]):
 
     def compose(self) -> ComposeResult:
         box = VerticalScroll(classes="dialog", can_focus=False)
-        box.border_title = f" {escape(self.title_text())} "
+        box.border_title = Content(f" {clean(self.title_text())} ")
         with box:
             yield from self.contents()
 
@@ -131,10 +132,10 @@ class Confirm(Dialog[bool]):
         return self.heading
 
     def contents(self) -> ComposeResult:
-        yield Static(Text(self.detail))
+        yield Static(Text(clean(self.detail, keep="\n")))
         with Horizontal(classes="buttons"):
             yield Button("cancel", id="no", compact=True)
-            yield Button(Text(self.yes), id="yes", compact=True)
+            yield Button(Text(clean(self.yes)), id="yes", compact=True)
 
     def on_mount(self) -> None:
         self.query_one("#no", Button).focus()
@@ -162,7 +163,8 @@ class Info(Dialog[None]):
         return self.heading
 
     def contents(self) -> ComposeResult:
-        yield Static(Text(self.text) if isinstance(self.text, str) else self.text)
+        body = self.text
+        yield Static(Text(clean(body, keep="\n\t")) if isinstance(body, str) else body)
         yield Static(hints(("c", "copy"), ("esc", "close")), classes="hints")
 
     def action_copy(self) -> None:
@@ -244,7 +246,7 @@ class SignIn(Dialog[bool]):
         finally:
             self._flow = None
         await self.prehole.supervisor.refresh()
-        self.app.notify(f"signed in to {self.friendly}", timeout=3, markup=False)
+        self.app.notify(f"signed in to {clean(self.friendly)}", timeout=3, markup=False)
         self.dismiss(True)
 
     async def _save(self, token: Token) -> None:
@@ -260,7 +262,7 @@ class SignIn(Dialog[bool]):
         self.query_one("#status", Static).update(
             Text.assemble(("◌ ", style.GOLD), f"waiting for you: {said}")
         )
-        address = Text(self.url, style.MUTED, overflow="ellipsis")
+        address = Text(clean(self.url), style.MUTED, overflow="ellipsis")
         address.truncate(180, overflow="ellipsis")
         self.query_one("#address", Static).update(address)
         self.query_one("#waiting").display = True
@@ -270,7 +272,7 @@ class SignIn(Dialog[bool]):
         self.query_one("#status", Static).update(
             Text.assemble(
                 (f"{style.FAILED} that did not work\n\n", style.ROSE),
-                (f"{message[:1].upper()}{message[1:]}", style.TEXT),
+                (clean(f"{message[:1].upper()}{message[1:]}"), style.TEXT),
             )
         )
         self.query_one("#retry-row").display = True
@@ -289,7 +291,7 @@ class SignIn(Dialog[bool]):
         except AuthError as error:
             # a wrong paste leaves the flow waiting; a refusal ends it and the worker reports it
             if self._flow is not None:
-                self.query_one("#problem", Static).update(Text(str(error), style.ROSE))
+                self.query_one("#problem", Static).update(Text(clean(str(error)), style.ROSE))
 
     def on_paste(self, event: events.Paste) -> None:
         """A paste with nothing focused is meant for the only field there is."""
@@ -325,7 +327,7 @@ class AskSecrets(Dialog[bool]):
     def contents(self) -> ComposeResult:
         yield Static(muted("Kept on this machine only, in a file no one else can read."))
         for i, name in enumerate(self.names):
-            yield Static(Text(name.replace("_", " ")), classes="gap")
+            yield Static(Text(clean(name.replace("_", " "))), classes="gap")
             yield Input(password=True, id=f"secret-{i}")
         yield Static(id="problem")
         yield Static(hints(("enter", "save"), ("esc", "later")), classes="hints")
@@ -347,7 +349,7 @@ class AskSecrets(Dialog[bool]):
         try:
             self.prehole.store.update_secrets(self.slug, keep)
         except (StoreError, OSError) as error:
-            self.query_one("#problem", Static).update(Text(str(error), style.ROSE))
+            self.query_one("#problem", Static).update(Text(clean(str(error)), style.ROSE))
             return
         await self.prehole.supervisor.refresh()
         self.dismiss(True)
@@ -394,7 +396,7 @@ class ImportProfile(Dialog[str | None]):
         try:
             self._profile = self._read(source)
         except StoreError as error:
-            summary.update(Text(str(error), style.MUTED))
+            summary.update(Text(clean(str(error)), style.MUTED))
             return
         summary.update(describe(self._profile))
 
@@ -409,7 +411,7 @@ class ImportProfile(Dialog[str | None]):
         try:
             slug = store.create(profile)
         except (StoreError, OSError) as error:
-            self.query_one("#summary", Static).update(Text(str(error), style.ROSE))
+            self.query_one("#summary", Static).update(Text(clean(str(error)), style.ROSE))
             return
         self._profile = None
         await self.prehole.supervisor.refresh()
@@ -427,7 +429,7 @@ def describe(profile: Profile) -> Text:
     rows.append(("writes", "refused (read-only)" if profile.policy.read_only else "allowed"))
     out = Text()
     for label, value in rows:
-        out.append(f"{label:<9}", style.MUTED).append(f"{value}\n")
+        out.append(f"{label:<9}", style.MUTED).append(f"{clean(value)}\n")
     for warning in import_warnings(profile):
-        out.append("\n! ", style.GOLD).append(warning, style.TEXT)
+        out.append("\n! ", style.GOLD).append(clean(warning), style.TEXT)
     return out

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
-import contextlib
 import json
 import ssl
 import time
@@ -18,6 +18,7 @@ from typing import Any, ClassVar
 import aiohttp
 from pydantic import ValidationError
 from pygments.token import Comment, Keyword, Name, Number, Operator, Punctuation, String, Token
+from rich.cells import cell_len, get_character_cell_size
 from rich.segment import Segment
 from rich.style import Style
 from rich.syntax import ANSISyntaxTheme, Syntax
@@ -28,6 +29,7 @@ from textual.binding import Binding, BindingType
 from textual.containers import Container, VerticalScroll
 from textual.geometry import Size
 from textual.scroll_view import ScrollView
+from textual.selection import Selection
 from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Static
@@ -39,7 +41,7 @@ from prehole.engine.headers import HOP_BY_HOP, MASK
 from prehole.engine.policy import BadPath, PolicyEngine, rule_for
 from prehole.engine.server import ProxyState
 from prehole.logs.access import AccessEntry
-from prehole.profile import HEADER_NAME_RE, READ_METHODS, Profile
+from prehole.profile import HEADER_NAME_RE, READ_METHODS, Policy, Profile
 from prehole.shell import Shell, curl, current, quote, variable
 from prehole.store import StoreError
 from prehole.tui.base import DepthScreen
@@ -48,6 +50,9 @@ from prehole.tui.traffic import clean, rule_of
 
 _DECODED_LIMIT = 4 * 1024 * 1024
 _SHOWN_CHARS = 100_000
+_PRETTY_BYTES = 1024 * 1024  # json.loads cannot be interrupted, so more than this is shown as sent
+_COLOURED_LINE = 4000
+_INLINE_BYTES = 4000  # a body this small is laid out at once, the rest away from the event loop
 
 THEME = ANSISyntaxTheme(
     {
@@ -226,6 +231,21 @@ def as_text(data: bytes) -> str | None:
     return None
 
 
+def _pretty(text: str) -> str:
+    """JSON indented, only as far as will be shown; unchanged if it is not JSON."""
+    try:
+        chunks = json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(json.loads(text))
+        out, size = [], 0
+        for chunk in chunks:
+            out.append(chunk)
+            size += len(chunk)
+            if size > _SHOWN_CHARS:  # deep nesting indents to many times the size
+                break
+    except (ValueError, RecursionError):
+        return text
+    return "".join(out)
+
+
 def body_view(side: Side) -> Text:
     """The body for reading: pretty, highlighted, and free of anything a terminal would obey."""
     if not side.size and not side.body:
@@ -240,8 +260,8 @@ def body_view(side: Side) -> Text:
     lexer = "text"
     if "json" in mime or text.lstrip()[:1] in ("{", "["):
         lexer = "json"
-        with contextlib.suppress(ValueError, RecursionError):
-            text = json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+        if len(data) <= _PRETTY_BYTES:
+            text = _pretty(text)
     elif "xml" in mime or "html" in mime:
         lexer = "html" if "html" in mime else "xml"
     shortened = len(text) > _SHOWN_CHARS
@@ -264,6 +284,98 @@ def side_view(side: Side, *, note: str = "") -> Text:
     out.append("\n")
     out.append_text(Text(note, style.MUTED) if note else body_view(side))
     return out
+
+
+Laid = tuple[Text, list[Text]]  # the whole of a pane's text, and the same line by line
+
+
+def laid_out(side: Side, note: str) -> Laid:
+    out = side_view(side, note=note)
+    # cutting a row out of a line costs as much as the line has colours, so long ones go plain
+    lines = [
+        Text(line.plain, style.TEXT) if len(line) > _COLOURED_LINE else line
+        for line in out.split("\n", allow_blank=True)
+    ]
+    return out, lines
+
+
+def _is_small(side: Side) -> bool:
+    return len(side.body) <= _INLINE_BYTES and len(decoded(side)) <= _INLINE_BYTES
+
+
+def _folds(line: str, width: int) -> list[int]:
+    """Where to cut a line so that each piece fits the width."""
+    if line.isascii():
+        return list(range(width, len(line), width))
+    cuts, used = [], 0
+    for index, char in enumerate(line):
+        size = get_character_cell_size(char)
+        if used + size > width and used:
+            cuts.append(index)
+            used = 0
+        used += size
+    return cuts
+
+
+class Body(Static):
+    """Long text that only lays out the lines on screen, so its length costs next to nothing."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.text = Text()
+        self.lines: list[Text] = [Text()]
+        self._cells: list[int] = [0]
+        self._rows: tuple[int, list[tuple[int, int, int]]] = (0, [])  # width, (line, from, to)
+
+    def show(self, laid: Laid) -> None:
+        self.text, self.lines = laid
+        self._cells = [cell_len(line.plain) for line in self.lines]
+        self._rows = (0, [])
+        self.refresh(layout=True)
+
+    def render(self) -> Text:
+        return self.text
+
+    def rows(self, width: int) -> list[tuple[int, int, int]]:
+        width = max(2, width)
+        if self._rows[0] != width:
+            rows = []
+            for number, (line, cells) in enumerate(zip(self.lines, self._cells, strict=True)):
+                start = 0
+                if cells > width:
+                    for cut in _folds(line.plain, width):
+                        rows.append((number, start, cut))
+                        start = cut
+                rows.append((number, start, len(line.plain)))
+            self._rows = (width, rows)
+        return self._rows[1]
+
+    def get_content_height(self, container: Size, viewport: Size, width: int) -> int:
+        return len(self.rows(width))
+
+    def render_line(self, y: int) -> Strip:
+        width, rows = self.size.width, self.rows(self.size.width)
+        base = self.visual_style.rich_style
+        if y >= len(rows):
+            return Strip.blank(width, base)
+        number, start, end = rows[y]
+        line = self.lines[number]
+        # slicing a Text walks all of it, so a plain line is sliced as a string
+        piece = line[start:end] if line.spans else Text(line.plain[start:end], line.style)
+        if self.text_selection and (span := self.text_selection.get_span(y)):
+            first, last = span
+            style_ = self.screen.get_component_rich_style("screen--selection")
+            piece.stylize(style_, first, len(piece) if last == -1 else last)
+        strip = Strip(list(piece.render(self.app.console))).adjust_cell_length(width, Style())
+        return strip.apply_style(base).apply_offsets(0, y)
+
+    def get_selection(self, selection: Selection) -> tuple[str, str]:
+        rows = self.rows(self.size.width)
+        shown = "\n".join(self.lines[n].plain[a:b] for n, a, b in rows)
+        return selection.extract(shown), "\n"
+
+    def selection_updated(self, selection: Selection | None) -> None:
+        self.refresh()
 
 
 # -- copying and sending again --------------------------------------------------------------
@@ -374,6 +486,46 @@ async def send_again(
         return response.status, (time.monotonic() - began) * 1000
 
 
+# -- rules from a request -------------------------------------------------------------------
+
+Edit = tuple[str, bool, str]  # list name, add (or else remove), rule
+_EDITS = {
+    ("deny", False): "Remove this rule from the deny list",
+    ("read_only_allow", True): "Let this write through although read-only",
+    ("allow", True): "Add to the allow list",
+}
+
+
+def edit(policy: Policy, edits: list[Edit]) -> None:
+    """Make these changes to the lists as they are now."""
+    for name, add, rule in edits:
+        rules = getattr(policy, name)
+        if not add:
+            setattr(policy, name, [r for r in rules if r.strip() != rule])
+        elif rule not in rules:
+            setattr(policy, name, [*rules, rule])
+
+
+def to_allow(policy: Policy, method: str, path: str, headers: dict[str, str]) -> list[Edit]:
+    """Every change it takes to let this request through; ValueError if rules cannot."""
+    trial, edits = policy.model_copy(deep=True), list[Edit]()
+    rule = rule_for(method, path)
+    while not (decision := PolicyEngine(trial).decide(method, path, headers)).allowed:
+        if decision.rule == "read_only":
+            step = ("read_only_allow", True, rule)
+        elif decision.rule:
+            step = ("deny", False, decision.rule)
+        elif decision.reason == "no allow rule matches":
+            step = ("allow", True, rule)
+        else:
+            raise ValueError(f"rules cannot allow this: {decision.reason}")
+        if step in edits:
+            raise ValueError(f"rules cannot allow this: {decision.reason}")
+        edits.append(step)
+        edit(trial, [step])
+    return edits
+
+
 # -- the screens ----------------------------------------------------------------------------
 
 
@@ -383,9 +535,37 @@ class Pane(VerticalScroll, can_focus=True):
     def __init__(self, title: str, *, id: str) -> None:
         super().__init__(id=id)
         self.border_title = f" {title} "
+        self._wanted: tuple[Side, str] | None = None
+        self._shown: tuple[Side, str] | None = None
+        self._busy = False
 
     def compose(self) -> ComposeResult:
-        yield Static()
+        yield Body()
+
+    def fill(self, side: Side, note: str) -> None:
+        """Show a side; a large one appears when it is ready."""
+        self._wanted = (side, note)
+        if self._busy or self._wanted == self._shown:
+            return
+        body = self.query_one(Body)
+        if note or _is_small(side):
+            body.show(laid_out(side, note))
+            self._shown = self._wanted
+            return
+        if self._shown is None:
+            headers = side_view(Side(side.headers), note="reading the body…")
+            body.show((headers, list(headers.split("\n", allow_blank=True))))
+        self._busy = True
+        self.run_worker(self._lay_out())
+
+    async def _lay_out(self) -> None:
+        # one at a time: what arrives meanwhile is taken up after, not on top
+        while self._wanted is not None and self._wanted != self._shown:
+            wanted = self._wanted
+            laid = await asyncio.to_thread(laid_out, *wanted)
+            self.query_one(Body).show(laid)
+            self._shown = wanted
+        self._busy = False
 
 
 class Request(DepthScreen):
@@ -456,11 +636,11 @@ class Request(DepthScreen):
         shot = self.shot
         self.query_one("#head", Static).update(self._summary())
         missing = "" if shot.captured else "not captured: turn on “record bodies” in settings"
-        self.query_one("#request Static", Static).update(side_view(shot.request, note=missing))
+        self.query_one("#request", Pane).fill(shot.request, missing)
         note = missing
         if shot.running and not shot.response.headers:
             note = "still waiting for the answer…"
-        self.query_one("#response Static", Static).update(side_view(shot.response, note=note))
+        self.query_one("#response", Pane).fill(shot.response, note)
 
     def _summary(self) -> Text:
         shot = self.shot
@@ -529,55 +709,54 @@ class Request(DepthScreen):
         self._add_rule(allow=False)
 
     def _add_rule(self, *, allow: bool) -> None:
+        method, path = self.shot.method, self.shot.target.partition("?")[0]
+        headers = dict(self.shot.request.headers)
         try:
-            profile = self.prehole.store.load(self.slug)
-            rule = rule_for(self.shot.method, self.shot.target.partition("?")[0])
-            now = PolicyEngine(profile.policy).decide(
-                self.shot.method, self.shot.target.partition("?")[0], {}
-            )
-        except (BadPath, StoreError, ValueError) as error:
+            policy = self.prehole.store.load(self.slug).policy
+            rule = rule_for(method, path)
+            now = PolicyEngine(policy).decide(method, path, headers)
+            if allow == now.allowed and (allow or now.rule):
+                self._say(f"these are already {'allowed' if allow else 'refused'}")
+                return
+            if allow:
+                edits = to_allow(policy, method, path, headers)
+                title, yes = "allow calls like this", "allow them"
+                detail = "\n\n".join(f"{_EDITS[name, add]}:\n\n  {r}" for name, add, r in edits)
+            else:
+                edits = [("deny", True, rule)]
+                title, yes = "refuse calls like this", "refuse them"
+                detail = f"Add to the deny list:\n\n  {rule}\n\nMatching requests will be refused."
+        except (BadPath, StoreError, ValueError, OSError) as error:
             self._say(str(error), severity="warning")
             return
-        policy = profile.policy
-        if allow == now.allowed and (allow or now.rule):
-            self._say(f"these are already {'allowed' if allow else 'refused'}")
-            return
-        changes: dict[str, list[str]] = {}
-        if not allow:
-            changes["deny"] = [*policy.deny, rule]
-            title, yes = "refuse calls like this", "refuse them"
-            detail = f"Add to the deny list:\n\n  {rule}\n\nMatching requests will be refused."
-        else:
-            title, yes = "allow calls like this", "allow them"
-            method = self.shot.method.upper()
-            if now.rule and now.rule != "read_only" and now.rule in policy.deny:
-                changes["deny"] = [r for r in policy.deny if r != now.rule]
-                detail = f"Remove this rule from the deny list:\n\n  {now.rule}"
-            else:
-                if policy.read_only and method not in READ_METHODS:
-                    changes["read_only_allow"] = [*policy.read_only_allow, rule]
-                    detail = f"Let this write through although read-only:\n\n  {rule}"
-                if policy.allow:
-                    changes["allow"] = [*policy.allow, rule]
-                    if "read_only_allow" not in changes:
-                        detail = f"Add to the allow list:\n\n  {rule}"
-            if not changes:
-                self._say("no rule here would help: see the rules tab", severity="warning")
-                return
 
         async def answer(sure: bool | None) -> None:
             if not sure:
                 return
+            through = False
+
+            def change(profile: Profile) -> Profile:
+                nonlocal through
+                edit(profile.policy, edits)
+                if allow:
+                    through = PolicyEngine(profile.policy).decide(method, path, headers).allowed
+                return profile
+
             try:
-                fresh = self.prehole.store.load(self.slug)
-                for name, value in changes.items():
-                    setattr(fresh.policy, name, value)
-                self.prehole.store.save(self.slug, fresh)
-            except (StoreError, ValidationError, OSError) as error:
+                self.prehole.store.update(self.slug, change)
+            except (StoreError, ValidationError, ValueError, OSError) as error:
                 self._say(str(error), severity="error")
                 return
             await self.prehole.supervisor.refresh()
-            self._say("rules saved", timeout=2)
+            if not allow:
+                self._say("rules saved", timeout=2)
+            elif through:
+                self._say("rules saved: these are allowed now", timeout=2)
+            else:
+                self._say(
+                    "rules saved, but they changed meanwhile: still refused, press a again",
+                    severity="warning",
+                )
             self.prehole.found("rule-from-request")
 
         self.app.push_screen(Confirm(title, detail, yes), answer)

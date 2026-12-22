@@ -14,7 +14,9 @@ from textual.widgets import Static
 
 from prehole import shell, style
 from prehole.secrets import Secrets
+from prehole.store import StoreError
 from prehole.tui.dialogs import Confirm
+from prehole.tui.traffic import clean
 
 if TYPE_CHECKING:
     from prehole.tui.app import PreholeApp
@@ -146,7 +148,15 @@ class ConnectTab(VerticalScroll, can_focus=True):
                 secrets.local_password = fresh.local_password
                 secrets.local_key = fresh.local_key
 
-            self.prehole.store.update_secrets(self.slug, change)
+            store = self.prehole.store
+            try:
+                store.load(self.slug)
+                with store.secrets_lock(self.slug):
+                    store.load(self.slug)  # still there, now that it cannot be removed
+                    store.update_secrets(self.slug, change)
+            except (StoreError, OSError) as error:
+                self.notify(clean(str(error)), markup=False, severity="error")
+                return
             await self.prehole.supervisor.refresh()
             self.refresh_view()
             self.notify("new local credentials", timeout=2)

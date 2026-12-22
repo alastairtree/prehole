@@ -24,8 +24,10 @@ from prehole import shell, style
 from prehole.auth.base import AuthState
 from prehole.engine.events import Event, EventKind, Verdict
 from prehole.engine.server import ProxyServer, ProxyState
+from prehole.profile import Profile
 from prehole.store import Broken, StoreError, missing_secrets, placeholders
 from prehole.tui.lane import Lane
+from prehole.tui.traffic import clean
 
 if TYPE_CHECKING:
     from prehole.tui.app import PreholeApp
@@ -74,17 +76,17 @@ def needs_person(proxy: ProxyServer) -> bool:
     return proxy.authenticator.status().state is AuthState.SIGN_IN
 
 
-def token_line(proxy: ProxyServer, now: float | None = None) -> Text:
+def token_line(proxy: ProxyServer, now: float | None = None, *, fix: str = "e") -> Text:
     """How this proxy's requests are signed, and whether that needs anyone."""
     now = time.time() if now is None else now
     profile = proxy.profile
     if profile.oauth is None:
         if missing := missing_secrets(profile, proxy.secrets):
             what = "key" if len(missing) == 1 else "keys"
-            return Text(f"✕ needs its {what}: press e", style.ROSE)
+            return Text(f"✕ needs its {what}: press {fix}", style.ROSE)
         unset = sorted(n for k, n in placeholders(profile) if k == "env" and n not in os.environ)
         if unset:
-            return Text(f"✕ needs ${unset[0]} in the environment: press e", style.ROSE)
+            return Text(f"✕ needs ${clean(unset[0])} in the environment: press e", style.ROSE)
         if profile.signs_requests:
             return Text.assemble(("● ", style.TEAL), ("key added by prehole", style.MUTED))
         return Text("· no sign-in needed", style.MUTED)
@@ -93,13 +95,13 @@ def token_line(proxy: ProxyServer, now: float | None = None) -> Text:
     if status.state is AuthState.SIGN_IN:
         return Text("◌ needs you: press l to sign in", f"bold {style.ROSE}")
     if status.state is AuthState.REFRESHING:
-        return Text(f"◌ {status.detail or 'getting a token'}", style.GOLD)
+        return Text(f"◌ {clean(status.detail) or 'getting a token'}", style.GOLD)
     if status.obtained_at is None:
         return Text("● ready to get a token", style.MUTED)
 
     token = proxy.secrets.token
     renews = profile.oauth.flow == "client_credentials" or bool(token and token.refresh_token)
-    who = f"signed in as {shorten(status.user, 28)}" if status.user else "signed in"
+    who = f"signed in as {shorten(clean(status.user), 28)}" if status.user else "signed in"
     colour, then = style.TEAL, ""
     ends = status.refresh_expires_at if renews else status.expires_at
     if status.detail:
@@ -132,7 +134,9 @@ def stats_line(proxy: ProxyServer, width: int) -> Text:
         parts.append(Text(f"✕ {stats.errors} failed", style.ROSE))
     trouble = len(parts)
     for method, count in stats.by_method.most_common(4):
-        label = Text.assemble((method, style.method_style(method)), (f" {count}", style.TEXT))
+        label = Text.assemble(
+            (clean(method), style.method_style(method)), (f" {count}", style.TEXT)
+        )
         parts.insert(len(parts) - trouble, label)
     if not stats.total and not stats.active:
         parts = [Text("quiet so far", style.MUTED)]
@@ -162,7 +166,7 @@ def _run(app: PreholeApp, work: Callable[[], object]) -> None:
             if hasattr(result, "__await__"):
                 await result  # ty: ignore[invalid-await]
         except (StoreError, OSError) as error:
-            app.notify(str(error), severity="error", markup=False)
+            app.notify(clean(str(error)), severity="error", markup=False)
 
     app.run_worker(guarded(), group="proxies", exit_on_error=False)
 
@@ -178,19 +182,22 @@ def toggle_open(app: PreholeApp, slug: str) -> None:
         await app.supervisor.enable(slug)
         proxy = app.supervisor.proxies.get(slug)
         if proxy and proxy.state is ProxyState.ERROR:
-            app.notify(f"{proxy.profile.name}: {proxy.error}", severity="error", markup=False)
+            said = clean(f"{proxy.profile.name}: {proxy.error}")
+            app.notify(said, severity="error", markup=False)
 
     _run(app, work)
 
 
 def toggle_read_only(app: PreholeApp, slug: str) -> None:
     async def work() -> None:
-        profile = app.store.load(slug)
-        profile.policy.read_only = not profile.policy.read_only
-        app.store.save(slug, profile)
+        def change(profile: Profile) -> Profile:
+            profile.policy.read_only = not profile.policy.read_only
+            return profile
+
+        profile = app.store.update(slug, change)
         await app.supervisor.refresh()
         now = "read-only" if profile.policy.read_only else "letting writes through"
-        app.notify(f"{profile.name} is {now}", timeout=2, markup=False)
+        app.notify(f"{clean(profile.name)} is {now}", timeout=2, markup=False)
         app.found("read-only")
 
     _run(app, work)
@@ -200,7 +207,7 @@ def duplicate(app: PreholeApp, slug: str) -> None:
     async def work() -> None:
         new = app.store.duplicate(slug)
         await app.supervisor.refresh()
-        app.notify(f"{app.store.load(new).name} is ready", timeout=2, markup=False)
+        app.notify(f"{clean(app.store.load(new).name)} is ready", timeout=2, markup=False)
         app.found("duplicate")
         focus = getattr(app.screen, "focus_proxy", None)
         if focus:
@@ -237,7 +244,10 @@ def share(app: PreholeApp, slug: str) -> None:
         link = app.store.share_link(slug)
         body = Text(link, style.TEAL, overflow="fold")
         body.append("\n\nIt holds no passwords, keys or tokens.\n", style.TEXT)
-        body.append(f"The same thing as a file: {app.store.home.profile_file(slug)}", style.MUTED)
+        body.append(
+            f"The same thing as a file: {clean(str(app.store.home.profile_file(slug)))}",
+            style.MUTED,
+        )
         app.push_screen(Info(f"link to {shorten(_named(app, slug), 40)}", body, link))
         app.found("share")
 
@@ -259,10 +269,12 @@ def sign_in(app: PreholeApp, slug: str) -> None:
     proxy = app.supervisor.proxies.get(slug)
     if proxy is None:
         return
-    if proxy.profile.oauth is None:
-        app.notify(f"{proxy.profile.name} has no sign-in", timeout=2, markup=False)
-        return
-    app.sign_in(slug)
+    if proxy.profile.oauth is not None:
+        app.sign_in(slug)
+    elif missing_secrets(proxy.profile, proxy.secrets):
+        app.dig(slug, "signin")  # where keys are given
+    else:
+        app.notify(f"{clean(proxy.profile.name)} has no sign-in", timeout=2, markup=False)
 
 
 # -- the cards ---------------------------------------------------------------------------------
@@ -372,10 +384,16 @@ class ProxyCard(Card):
         return proxy is not None and proxy.state is ProxyState.RUNNING
 
     def keys(self) -> Keys:
+        proxy = self.proxy
+        sign_in: Keys = []
+        if proxy and proxy.profile.oauth:
+            sign_in = [("l", "sign in")]
+        elif proxy and missing_secrets(proxy.profile, proxy.secrets):
+            sign_in = [("l", "add key")]
         return [
             ("enter", "dig in"),
             ("space", "shut" if self.is_open else "open"),
-            ("l", "sign in"),
+            *sign_in,
             ("c", "connect"),
             ("r", "read-only"),
             ("n", "new"),
@@ -442,7 +460,7 @@ class ProxyCard(Card):
         else:
             glyph, colour = style.RUNNING, style.AMBER
         name_style = f"bold {style.TEXT}" if proxy.state is not ProxyState.STOPPED else style.MUTED
-        left = Text.assemble((glyph, colour), " ", (proxy.profile.name, name_style))
+        left = Text.assemble((glyph, colour), " ", (clean(proxy.profile.name), name_style))
         right = Text()
         if proxy.profile.policy.read_only:
             right.append(f" {style.READ_ONLY} read-only ", f"bold {style.BG} on {style.TEAL}")
@@ -458,7 +476,7 @@ class ProxyCard(Card):
         proxy = self.proxy
         if proxy is None:
             return Text()
-        address = backend_address(proxy.profile.url)
+        address = clean(backend_address(proxy.profile.url))
         if self.is_open:
             return Text(shorten(address, width), style.MUTED)
         return Text(f"→ {shorten(address, width - 2)}", style.MUTED)
@@ -469,7 +487,7 @@ class ProxyCard(Card):
             return Text()
         if proxy.state is ProxyState.ERROR:
             fix = "press e to change it" if "port" in proxy.error else "space tries again"
-            return Text(f"✕ {proxy.error} · {fix}", style.ROSE)
+            return Text(f"✕ {clean(proxy.error)} · {fix}", style.ROSE)
         if proxy.state is ProxyState.STOPPED:
             return Text("shut · space opens it", style.MUTED)
         return stats_line(proxy, width)
@@ -479,8 +497,8 @@ class ProxyCard(Card):
         if proxy is None:
             return Text()
         if proxy.error:  # open, but its rules cannot be read
-            return Text(f"✕ refusing everything: {proxy.error} · press e", style.ROSE)
-        return token_line(proxy)
+            return Text(f"✕ refusing everything: {clean(proxy.error)} · press e", style.ROSE)
+        return token_line(proxy, fix="l")
 
     def traffic(self, event: Event) -> None:
         exchange = event.exchange
@@ -550,17 +568,19 @@ class BrokenCard(Card):
                 line.refresh()
 
     def title(self) -> tuple[Text, Text]:
-        left = Text.assemble((style.FAILED, style.ROSE), " ", (self.slug, f"bold {style.TEXT}"))
+        left = Text.assemble(
+            (style.FAILED, style.ROSE), " ", (clean(self.slug), f"bold {style.TEXT}")
+        )
         return left, Text("broken file", style.ROSE)
 
     def _why(self, width: int) -> Text:
         why = self.broken.error.replace(f"{self.broken.path}", "it").replace("\n", " ")
         why = why.removeprefix("it: ").removeprefix("it ")
-        return Text(shorten(why, width), style.ROSE)
+        return Text(shorten(clean(why), width), style.ROSE)
 
     def _where(self, width: int) -> Text:
         return Text.assemble(
-            ("fix ", style.MUTED), (shorten(str(self.broken.path), width - 4), style.TEXT)
+            ("fix ", style.MUTED), (shorten(clean(str(self.broken.path)), width - 4), style.TEXT)
         )
 
     def action_copy_path(self) -> None:

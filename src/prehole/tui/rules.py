@@ -16,7 +16,7 @@ from textual.widgets import Input, Static, TextArea
 
 from prehole import style
 from prehole.engine.policy import METHODS, BadPath, PolicyEngine, Rule
-from prehole.profile import Policy
+from prehole.profile import Policy, Profile
 from prehole.store import StoreError
 from prehole.tui.toggle import Toggle
 from prehole.tui.traffic import clean
@@ -89,7 +89,7 @@ class RulesTab(Vertical):
     RulesTab TextArea {{
         width: 1fr; height: 1fr; border: round {style.RIM}; padding: 0 1; margin-right: 1;
         background: {style.BG}; border-title-color: {style.MUTED};
-        border-subtitle-color: {style.MUTED};
+        border-subtitle-color: {style.MUTED}; scrollbar-size-horizontal: 0;
     }}
     RulesTab TextArea:focus {{
         border: round {style.AMBER}; background-tint: 0%; border-title-color: {style.TEXT};
@@ -125,7 +125,8 @@ class RulesTab(Vertical):
     def __init__(self, slug: str) -> None:
         super().__init__()
         self.slug = slug
-        self._loaded: dict[str, list[str]] = {}
+        self._loaded: dict[str, list[str]] = {}  # what each box was filled from
+        self._saved: dict[str, list[str]] = {}  # what the profile last said
 
     @property
     def prehole(self) -> PreholeApp:
@@ -163,17 +164,44 @@ class RulesTab(Vertical):
         self.query_one(Toggle).set(policy.read_only)
         for name, _, _ in LISTS:
             saved = list(getattr(policy, name))
-            if self._loaded.get(name) != saved:
+            box = self.query_one(f"#{name}", TextArea)
+            first = name not in self._loaded
+            if first or (saved != self._loaded[name] and not (box.has_focus or self._dirty(name))):
                 self._loaded[name] = saved
-                self.query_one(f"#{name}", TextArea).text = "\n".join(saved)
+                box.text = "\n".join(saved)
+            elif saved == rules_in(box.text):
+                self._loaded[name] = saved  # both sides came to the same
+            self._saved[name] = saved
+            self._mark(name)
         self._describe(policy.read_only)
         self._try()
+
+    def _dirty(self, name: str) -> bool:
+        return rules_in(self.query_one(f"#{name}", TextArea).text) != self._loaded.get(name)
+
+    def _conflict(self, name: str) -> bool:
+        """Whether a list was changed elsewhere and also edited here."""
+        saved = self._saved.get(name)
+        mine = rules_in(self.query_one(f"#{name}", TextArea).text)
+        return saved != self._loaded.get(name) and saved != mine and self._dirty(name)
+
+    def _mark(self, name: str) -> None:
+        """Say under a box what is wrong with it, or else its hint."""
+        box = self.query_one(f"#{name}", TextArea)
+        hint = next(hint for key, _, hint in LISTS if key == name)
+        problem = problem_in(rules_in(box.text)) if box.has_class("-bad") else ""
+        note = clean(problem) if problem else hint
+        colour = style.ROSE if problem else style.MUTED
+        if not problem and self._conflict(name):
+            note, colour = "changed elsewhere", style.GOLD
+        box.border_subtitle = Content(f" {note} ")
+        box.styles.border_subtitle_color = colour
 
     def _describe(self, read_only: bool) -> None:
         words = Text()
         words.append("read-only", f"bold {style.TEAL if read_only else style.TEXT}")
         words.append(
-            "   only GET, HEAD and OPTIONS go through"
+            "   only GET, HEAD, OPTIONS and what the last list names go through"
             if read_only
             else "   off: writes reach the backend",
             style.MUTED,
@@ -192,43 +220,73 @@ class RulesTab(Vertical):
         line = self.query_one("#try", Input).value
         self.query_one("#verdict", Static).update(verdict(self._draft(), line))
 
-    async def save(self) -> None:
-        """Save what can be saved; a box with a bad rule is marked and kept as it is."""
-        changes: dict[str, object] = {"read_only": self.query_one(Toggle).value}
-        for name, title, hint in LISTS:
+    async def save(self, *, overwrite: bool = False, read_only: bool | None = None) -> None:
+        """Save what the person changed; a box with a bad rule is marked and kept as it is."""
+        changes: dict[str, object] = {} if read_only is None else {"read_only": read_only}
+        for name, _, _ in LISTS:
             box = self.query_one(f"#{name}", TextArea)
             rules = rules_in(box.text)
-            problem = problem_in(rules)
-            box.set_class(bool(problem), "-bad")
-            box.border_subtitle = Content(f" {clean(problem) if problem else hint} ")
-            box.styles.border_subtitle_color = style.ROSE if problem else style.MUTED
-            box.border_title = f" {title} "
-            if not problem:
+            box.set_class(bool(problem_in(rules)), "-bad")
+            if self._dirty(name) and not problem_in(rules):
                 changes[name] = rules
-        store = self.prehole.store
-        try:
-            profile = store.load(self.slug)
-            if all(getattr(profile.policy, k) == v for k, v in changes.items()):
-                return
+        wrote, held = False, False
+
+        def change(profile: Profile) -> Profile | None:
+            nonlocal wrote, held
+            for name, _, _ in LISTS:
+                self._saved[name] = list(getattr(profile.policy, name))
+                if name in changes and not overwrite and self._conflict(name):
+                    del changes[name]  # what was done elsewhere is not dropped unasked
+                    held = True
             for key, value in changes.items():
+                wrote = wrote or getattr(profile.policy, key) != value
                 setattr(profile.policy, key, value)
-                if key != "read_only":
-                    self._loaded[key] = list(cast("list[str]", value))
-            store.save(self.slug, profile)
+            return profile if wrote else None
+
+        try:
+            if changes:
+                self.prehole.store.update(self.slug, change)
         except (StoreError, ValidationError, OSError) as error:
             self.notify(clean(str(error)), markup=False, severity="error")
+            return
+        for name, _, _ in LISTS:
+            if name in changes:
+                self._loaded[name] = self._saved[name] = cast("list[str]", changes[name])
+            self._mark(name)
+        if held:
+            self.notify("not saved: changed elsewhere · ctrl+s saves yours", severity="warning")
+        if not wrote:
             return
         await self.prehole.supervisor.refresh()
         self.notify("rules saved", timeout=2)
 
+    async def save_pending(self) -> str | None:
+        """Save what can be saved; say which list could not be."""
+        if not self._loaded or not self.query(Toggle):
+            return None  # never filled, so nothing was edited
+        await self.save()
+        for name, title, _ in LISTS:
+            if not self._dirty(name):
+                continue
+            if self._conflict(name):
+                why = "was changed elsewhere"
+            elif problem_in(rules_in(self.query_one(f"#{name}", TextArea).text)):
+                why = "has a rule that cannot be read"
+            else:
+                why = "could not be written"
+            return f"the “{title}” list {why}, so your edit is not saved."
+        return None
+
     async def on_toggle_changed(self, event: Toggle.Changed) -> None:
         self._describe(event.value)
         self._try()
-        await self.save()
+        await self.save(read_only=event.value)
         if event.value:
             self.prehole.found("read-only")
 
-    def on_text_area_changed(self) -> None:
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id in self._loaded:
+            self._mark(event.text_area.id)
         self._try()
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -240,9 +298,10 @@ class RulesTab(Vertical):
         # leaving the screen blurs a box too, when there is nothing left to read
         if isinstance(event.widget, TextArea) and self.query(Toggle):
             await self.save()
+            self.refresh_view()  # a box that was left alone can now show outside changes
 
     async def action_save(self) -> None:
-        await self.save()
+        await self.save(overwrite=True)
 
     def action_try_it(self) -> None:
         self.query_one("#try", Input).focus()

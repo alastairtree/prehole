@@ -30,8 +30,10 @@ from prehole.store import StoreError, missing_secrets
 from prehole.tui.base import DepthScreen, Keys
 from prehole.tui.dialogs import AskSecrets, ImportProfile
 from prehole.tui.hole import Hole
+from prehole.tui.traffic import clean
 
 PROBE_DELAY = 0.5
+WIDE = 110  # columns: the hole (42) and the questions (68) side by side
 IMPORT = "import"
 GAP = "    "
 STEPS = ("what", "where", "key", "leash", "open")
@@ -84,7 +86,7 @@ def found_line(result: ProbeResult) -> Text:
     else:
         summary = result.summary.removesuffix(" (untrusted TLS certificate)")
         said = summary[:1].lower() + summary[1:]
-    return Text.assemble(("✓ ", style.TEAL), said)
+    return Text.assemble(("✓ ", style.TEAL), clean(said))
 
 
 @dataclass(frozen=True)
@@ -199,10 +201,13 @@ class Wizard(DepthScreen):
         Binding("escape", "climb", "back"),
         Binding("up", "pick(-1)", "up", show=False),
         Binding("down", "pick(1)", "down", show=False),
+        # where the focus is not a text field, a stray q must not throw the answers away
+        Binding("q", "stay", show=False),
     ]
 
     def __init__(self) -> None:
         super().__init__()
+        self._warned = ""
         self.step = 0
         self.recipe: Recipe = RECIPES["custom"]
         self.url = ""
@@ -280,7 +285,7 @@ class Wizard(DepthScreen):
         self._show(0)
 
     def on_resize(self) -> None:
-        self.set_class(self.size.width < 100, "-narrow")
+        self.set_class(self.size.width < WIDE, "-narrow")
         self._paint()
 
     def _list_recipes(self, wanted: str) -> None:
@@ -293,6 +298,8 @@ class Wizard(DepthScreen):
             matches.sort(key=lambda r: text not in r.title.casefold())
             matches = matches or list(RECIPES.values())
             chosen = matches[0].key
+            if len(text) >= 3 and "import from a friend".startswith(text):
+                chosen = IMPORT
         options.clear_options()
         width = max(len(r.title) for r in RECIPES.values())
         for r in matches:
@@ -349,7 +356,8 @@ class Wizard(DepthScreen):
         self.query_one("#trail", Static).update(Text.assemble(" ", trail))
         question, aside, help_text = self._words()
         self.query_one("#question", Static).update(question)
-        self.query_one("#aside", Static).update(Text(aside, overflow="ellipsis", no_wrap=True))
+        aside_line = Text(clean(aside), overflow="ellipsis", no_wrap=True)
+        self.query_one("#aside", Static).update(aside_line)
         self.query_one("#help", Static).update(help_text)
         # at 80x24 the list of step 1 needs the row more than the sentence does
         self.query_one("#aside").display = not (self.step == 0 and self.has_class("-narrow"))
@@ -374,6 +382,11 @@ class Wizard(DepthScreen):
                 hint = f"{recipe.title} is always here; change it for a gateway of your own."
             elif recipe.key == "prefect":
                 hint = "The address you open the Prefect UI at."
+            if self._bad_cert and not self.trusted:
+                hint = (
+                    "Someone could be in between. If you are sure of this server, space trusts it. "
+                    "Or tab back to the address, and enter goes on without."
+                )
             return "Where is it?", recipe.title, Text(hint)
         if self.step == 2:
             return self._key_words()
@@ -410,7 +423,7 @@ class Wizard(DepthScreen):
             found = ""
             if self.result and self.result.auth == "oidc":
                 found = found_line(self.result).plain.removeprefix("✓ ")
-            client = self.answers.get("client_id") or "prehole"
+            client = clean(self.answers.get("client_id") or "prehole")
             redirect = OAuth(issuer="https://x").redirect_uri
             said = Text.assemble(
                 f'Your identity provider needs a public client, id "{client}".\nRedirect address: ',
@@ -504,6 +517,9 @@ class Wizard(DepthScreen):
             back = 1
         self._keep_answers()
         self._show(back)
+
+    def action_stay(self) -> None:
+        """Keep the answers."""
 
     def action_pick(self, by: int) -> None:
         if self.step == 0:
@@ -632,6 +648,8 @@ class Wizard(DepthScreen):
             line = Text.assemble(("! ", style.GOLD), "its certificate is not trusted here")
         self.query_one("#probe", Static).update(line)
         self.query_one("#trust-row").display = self._bad_cert
+        if trusted and self.query_one("#trust", Switch).has_focus:
+            self.query_one("#address", Input).focus()  # so that enter goes on
         hole = self.query_one(Hole)
         hole.drop(style.TEAL if result.reachable else style.ROSE, refused=not result.reachable)
         if self.step == 2:
@@ -652,6 +670,11 @@ class Wizard(DepthScreen):
         if url != self.url:
             self.url = url
         self._start_probe()
+        if self._bad_cert and not self.trusted and url != self._warned:
+            self._warned = url  # once: going on without it is a choice too
+            self.query_one("#trust", Switch).focus()
+            self._paint()
+            return
         self._show(2 if self._kind() else 3)
 
     # -- step 3: the key ------------------------------------------------------------------------
@@ -778,14 +801,14 @@ class Wizard(DepthScreen):
         try:
             profile, secrets = self._profile()
         except ValueError as error:
-            self.query_one("#help", Static).update(Text(str(error), style.GOLD))
+            self.query_one("#help", Static).update(Text(clean(str(error)), style.GOLD))
             return
         self._creating = True
         app = self.prehole
         try:
             slug = app.store.create(profile, secrets, assign_port=False)
         except (StoreError, OSError) as error:
-            self.query_one("#help", Static).update(Text(str(error), style.ROSE))
+            self.query_one("#help", Static).update(Text(clean(str(error)), style.ROSE))
             self._creating = False
             return
         await app.supervisor.refresh()

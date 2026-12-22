@@ -256,11 +256,15 @@ async def test_a_self_signed_certificate_is_not_trusted_unless_said(store, tmp_p
             switch = app.screen.query_one("#trust", Switch)
             assert app.screen.query_one("#trust-row").display
             assert not switch.value
-            switch.value = True
+            app.screen.query_one("#address", Input).focus()
+            await pilot.press("enter")  # does not go past it without a word
+            await pilot.pause()
+            assert app.focused is switch and "space trusts it" in text(app, "#help")
+            await pilot.press("space")
             await pilot.pause()
             await probed(app, pilot)
             assert "without asking for credentials" in text(app, "#probe")
-            app.screen.query_one("#address", Input).focus()
+            assert app.focused is app.screen.query_one("#address", Input)
             await pilot.press("enter", "enter", "enter")
             await pilot.pause()
             _, profile = only_profile(store)
@@ -290,3 +294,33 @@ async def test_small_terminal_hides_the_hole(store):
         assert not app.screen.query_one("#shaft").display
         assert app.screen.query_one("#help").region.bottom <= 23
         assert app.screen.query_one(Choice)
+
+
+@pytest.mark.parametrize("width", [80, 100, 109, 110, 120])
+async def test_nothing_is_cut_off_at_any_width(store, width):
+    async with wizard(store, size=(width, 36)) as (app, _):
+        screen = app.screen
+        assert screen.has_class("-narrow") is (width < 110)
+        for widget in ("#column", "#find", "#recipes"):
+            region = screen.query_one(widget).region
+            assert region.x >= 0 and region.right <= width, widget
+
+
+async def test_typing_import_chooses_importing(store):
+    async with wizard(store) as (app, pilot):
+        await pilot.press(*"import", "enter")
+        await pilot.pause()
+        assert isinstance(app.screen, ImportProfile)
+
+
+async def test_q_on_the_leash_does_not_quit(store, backend):
+    async with wizard(store) as (app, pilot):
+        await address(app, pilot, backend.url)
+        await pilot.press("enter")  # leave the address
+        await pilot.pause()
+        assert app.screen.query_one("#leash").has_focus
+        await pilot.press("q")
+        await pilot.pause()
+        assert app.is_running
+        assert isinstance(app.screen, Wizard)
+        assert app.return_code is None

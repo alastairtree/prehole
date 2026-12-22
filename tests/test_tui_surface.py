@@ -10,7 +10,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from textual.widget import Widget
-from textual.widgets import Static
+from textual.widgets import Input, OptionList, Static, TabbedContent, TextArea
 
 from prehole.engine.events import Event, EventKind, Exchange
 from prehole.engine.server import ProxyState
@@ -23,12 +23,17 @@ from prehole.tui import card as cards
 from prehole.tui.app import PreholeApp
 from prehole.tui.base import KeyBar
 from prehole.tui.card import BrokenCard, ProxyCard
-from prehole.tui.commands import commands
+from prehole.tui.commands import commands, here
+from prehole.tui.dialogs import Confirm, Info
+from prehole.tui.dig import Dig
 from prehole.tui.guide import Guide
 from prehole.tui.hole import Hole
 from prehole.tui.lane import Lane
 from prehole.tui.notes import NOTES, FieldNotes, find, found
+from prehole.tui.settings import Field
 from prehole.tui.surface import TIPS, Surface
+from prehole.tui.traffic import TrafficList
+from prehole.tui.wizard import Wizard
 
 
 @pytest.fixture
@@ -450,3 +455,165 @@ async def test_news_while_a_screen_is_built_or_taken_down_is_harmless(store, bac
             await until(pilot, lambda app=app: isinstance(app.focused, ProxyCard))
             await pilot.press("enter")
             await until(pilot, lambda app=app: type(app.screen).__name__ == "Dig")
+
+
+async def test_a_name_with_markup_or_escapes_is_only_a_name(store, backend):
+    name = "api [/red] [@click=app.quit]x[/] \x1b]0;pwn\x07"
+    slug = add(store, name, backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36), notifications=True) as pilot:
+        await until(pilot, lambda: isinstance(app.focused, ProxyCard))
+        await until(pilot, lambda: "[/red]" in str(focused(app).border_title))
+        title = str(focused(app).border_title)
+        assert "\x1b" not in title
+        await pilot.press("ctrl+p")
+        await pilot.pause(0.3)
+        await pilot.press("escape")
+        await pilot.press("s")
+        await until(pilot, lambda: isinstance(app.screen, Info))
+        assert "[/red]" in str(app.screen.query_one(".dialog").border_title)
+        await pilot.press("c")
+        await pilot.press("escape", "r")  # the notification names it too
+        await until(pilot, lambda: store.load(slug).policy.read_only)
+        await until(pilot, lambda: len(app._notifications) >= 2)
+        assert all("\x1b" not in note.message for note in app._notifications)
+
+
+async def test_a_lane_rests_while_an_old_request_waits(store, backend):
+    add(store, "Alpha", backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.focused, ProxyCard))
+        lane = focused(app).query_one(Lane)
+        lane.send(1, "red")  # never answered
+        lane.send(2, "red", refused=True)
+        await until(pilot, lambda: len(lane._runners) == 1)
+        await until(pilot, lambda: not lane._timer._active.is_set())
+
+
+async def test_a_missing_key_is_asked_for_where_the_card_says(store, backend):
+    add(store, "Alpha", backend, headers=Headers(set={"X-Key": "{secret:api_key}"}))
+    add(store, "Beta", backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.focused, ProxyCard))
+        bar = surface_of(app).query_one(KeyBar)
+        assert "needs its key: press l" in str(focused(app).query_one("#third").render())
+        assert ("l", "add key") in bar.keys
+        await pilot.press("down")
+        await until(pilot, lambda: not {"add key", "sign in"} & {does for _, does in bar.keys})
+        await pilot.press("up", "l")
+        await until(pilot, lambda: isinstance(app.screen, Dig))
+        assert app.screen.query_one(TabbedContent).active == "signin"
+
+
+async def test_more_is_offered_only_where_it_works_and_arrows_click(store, backend):
+    add(store, "Alpha", backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.focused, ProxyCard))
+        bar = surface_of(app).query_one(KeyBar)
+        assert bar.keys[-1] == ("question_mark", "more")
+        await pilot.press("n")
+        await until(pilot, lambda: isinstance(app.screen, Wizard) and app.screen.focused)
+        bar = app.screen.query_one(KeyBar)
+        await until(pilot, lambda: ("question_mark", "more") not in bar.keys)
+        options = app.screen.query_one("#recipes", OptionList)
+        first = options.highlighted
+        down = str(bar.render()).index("↓")
+        await pilot.click(bar, offset=(down + 1, 0))  # the bar has a column of padding
+        await until(pilot, lambda: options.highlighted != first)
+
+
+async def test_digging_again_goes_to_the_level_that_is_open(store, backend):
+    first = add(store, "Alpha", backend)
+    second = add(store, "Beta", backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.focused, ProxyCard))
+
+        def digs() -> list[str]:
+            return [s.slug for s in app.screen_stack if isinstance(s, Dig)]
+
+        for slug in (first, first, second, second):
+            app.dig(slug)
+            await until(pilot, lambda slug=slug: digs() == [slug])
+            await until(pilot, lambda: isinstance(app.focused, TrafficList))
+        app.dig(second, "rules")
+        await until(pilot, lambda: app.screen.query_one(TabbedContent).active == "rules")
+        assert digs() == [second]
+
+
+async def test_the_palette_offers_the_keys_of_where_you_are(store, backend):
+    slug = add(store, "Alpha", backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.focused, ProxyCard))
+
+        def titles(screen) -> list[str]:
+            return [t for t, _, _ in here(app, screen, screen.focused)]
+
+        assert titles(app.screen) == ["new proxy"]  # the card's own are listed by name
+        app.dig(slug)
+        await until(pilot, lambda: isinstance(app.focused, TrafficList))
+        assert {"filter", "another day", "follow the newest", "climb up"} <= set(titles(app.screen))
+        await pilot.press("ctrl+p")
+        await pilot.press(*"another day")
+        await pilot.pause(0.5)
+        await pilot.press("enter")
+        await until(pilot, lambda: type(app.screen).__name__ == "Days")
+        await pilot.press("escape")
+        await pilot.press("ctrl+p")
+        await pilot.press(*"filter")
+        await pilot.pause(0.5)
+        await pilot.press("enter")
+        await until(pilot, lambda: isinstance(app.focused, Input))
+
+
+@pytest.mark.parametrize("key", ["ctrl+q", "q"])
+async def test_quitting_saves_what_is_being_edited(store, backend, key):
+    slug = add(store, "Alpha", backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.focused, ProxyCard))
+        app.dig(slug, "settings")
+        await until(pilot, lambda: bool(app.screen.query("SettingsTab Field")))
+        field = next(f for f in app.screen.query(Field) if f.setting.path == "logging.keep_days")
+        box = field.query_one(Input)
+        box.focus()
+        box.value = "3"
+        if key == "q":  # in a text field q is typed, so leave it for a switch first
+            app.screen.query_one("SettingsTab Toggle").focus()
+        await pilot.press(key)
+        await until(pilot, lambda: not app.is_running)
+    assert store.load(slug).logging.keep_days == 3
+
+
+@pytest.mark.parametrize("tab", ["settings", "rules"])
+async def test_quitting_asks_about_what_cannot_be_saved(store, backend, tab):
+    slug = add(store, "Alpha", backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.focused, ProxyCard))
+        app.dig(slug, tab)
+        wanted = "SettingsTab Field" if tab == "settings" else "TextArea"
+        await until(pilot, lambda: bool(app.screen.query(wanted)))
+        if tab == "settings":
+            field = next(
+                f for f in app.screen.query(Field) if f.setting.path == "logging.keep_days"
+            )
+            box = field.query_one(Input)
+            box.focus()
+            box.value = "-4"
+        else:
+            box = app.screen.query_one("#deny", TextArea)
+            box.focus()
+            box.text = "NONSENSE not-a-path"
+        await pilot.press("ctrl+q")
+        await until(pilot, lambda: isinstance(app.screen, Confirm))
+        await pilot.press("escape")  # stay
+        await until(pilot, lambda: app.screen.focused is box)
+        await pilot.press("ctrl+q")
+        await until(pilot, lambda: isinstance(app.screen, Confirm))
+        await pilot.press("ctrl+q")  # and mean it
+        await until(pilot, lambda: not app.is_running)

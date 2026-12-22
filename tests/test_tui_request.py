@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import shlex
@@ -20,6 +21,8 @@ from prehole.profile import LocalAuth, Policy, Profile
 from prehole.store import Store
 from prehole.tui.app import PreholeApp
 from prehole.tui.dialogs import Confirm
+from prehole.tui.dig import Dig
+from prehole.tui.request import Body as Shown
 from prehole.tui.request import (
     Bytes,
     Hex,
@@ -27,6 +30,7 @@ from prehole.tui.request import (
     body_view,
     curl_command,
     shot_of,
+    to_allow,
 )
 
 SECRET = "sk-very-secret-value"
@@ -190,3 +194,74 @@ def test_bodies_are_cut_off_honestly_and_stay_harmless():
     binary = Body(100)
     binary.feed(b"\x00\x01\x02")
     assert "binary" in body_view(shot_of(Exchange("p", "GET", "/", response_body=binary)).response)
+
+
+async def test_allow_removes_and_adds_all_it_takes(store, backend):
+    url, _ = backend
+    policy = Policy(read_only=True, deny=["POST /**"], allow=["/only/**"])
+    slug = add(store, url, policy=policy)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: slug in app.supervisor.proxies)
+        exchange = await post(app, slug)
+        await open_request(app, pilot, slug, exchange)
+        await pilot.press("a")
+        await until(pilot, lambda: isinstance(app.screen, Confirm))
+        other = store.load(slug)
+        other.policy.deny.append("DELETE /**")  # added while the question is up
+        store.save(slug, other)
+        await pilot.press("tab", "enter")
+        rule = "POST /api/flows/*"
+        await until(pilot, lambda: store.load(slug).policy.allow == ["/only/**", rule])
+        after = store.load(slug).policy
+        assert after.deny == ["DELETE /**"] and after.read_only_allow == [rule]
+        await until(pilot, lambda: app.supervisor.proxies[slug].profile.policy == after)
+        assert (await post(app, slug)).status == 200
+
+
+async def test_rules_that_cannot_help_are_not_saved():
+    with pytest.raises(ValueError, match="cannot allow"):
+        to_allow(Policy(), "TRACE", "/x", {})
+
+
+async def monitor(worst: list[float]) -> None:
+    while True:
+        before = time.perf_counter()
+        await asyncio.sleep(0.002)
+        worst.append(time.perf_counter() - before - 0.002)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        json.dumps([{"id": i, "name": "thing"} for i in range(130_000)]).encode(),  # one line
+        b"[" * 30_000 + b"]" * 30_000,  # too deep to parse
+        (b"[" * 900 + b"1" + b"]" * 900 + b",") * 100,  # indents to many times its size
+        b'"' + "漢".encode() * 100_000 + b'"',
+    ],
+    ids=["one-line", "too-deep", "indent-heavy", "wide"],
+)
+async def test_a_large_body_does_not_stall_the_loop(store, backend, body):
+    url, _ = backend
+    slug = add(store, url)
+    app = PreholeApp(store)
+    exchange = Exchange(
+        "p", "GET", "/", status=200, response_headers=[("X", "y")], response_body=Body(len(body))
+    )
+    exchange.response_body.feed(body)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: slug in app.supervisor.proxies)
+        app.dig(slug)
+        await until(pilot, lambda: isinstance(app.screen, Dig) and app.screen.focused)
+        worst: list[float] = []
+        watching = asyncio.create_task(monitor(worst))
+        app.inspect(slug, exchange)
+        await until(pilot, lambda: isinstance(app.screen, Request) and app.screen.focused)
+        shown = app.screen.query_one("#response Body", Shown)
+        await until(pilot, lambda: len(shown.text) > 1000)
+        await pilot.press("pagedown")
+        await pilot.resize_terminal(100, 36)
+        await pilot.pause(0.2)
+        watching.cancel()
+        # the target is 50 ms; the rest is room for a busy test machine
+        assert max(worst) < 0.25
