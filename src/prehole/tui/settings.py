@@ -14,6 +14,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, VerticalScroll
 from textual.message import Message
+from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import Input, Select, Static, TextArea
 
@@ -341,6 +342,7 @@ class Field(Horizontal):
         self.file = file  # where to edit what a box cannot hold
         self.locked = ""  # why the box cannot be typed in
         self.shown = ""  # what a text box was last given
+        self.fading: Timer | None = None  # about to take "saved" away
         self.problem = False  # the help line holds an error
         if self.is_text:
             self.shown = self._display(value)
@@ -390,6 +392,8 @@ class Field(Horizontal):
         self.query_one(".help", Static).update(Text(clean(message), colour))
 
     def say(self, message: str, colour: str) -> None:
+        if self.fading is not None:  # an earlier "saved" must not take this away
+            self.fading.stop()
         self.problem = colour == style.ROSE
         self._write(message, colour)
 
@@ -601,7 +605,7 @@ class SettingsTab(VerticalScroll, can_focus=True):
         field.saved(value)
         await self.prehole.supervisor.refresh()
         field.say("✓ saved", style.TEAL)
-        self.set_timer(2.5, field.rest)
+        field.fading = self.set_timer(2.5, field.rest)
         return True
 
     async def save_pending(self) -> str | None:
