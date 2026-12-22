@@ -74,6 +74,9 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
+# a test that hangs says where, and ends the run
+faulthandler_timeout = 100
+faulthandler_exit_on_timeout = true
 filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]
 
 [tool.ty.environment]

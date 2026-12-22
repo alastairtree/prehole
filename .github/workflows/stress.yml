@@ -1,0 +1,19 @@
+name: Stress (temporary)
+on:
+  push: { branches: ["task/**"] }
+permissions: { contents: read }
+jobs:
+  stress:
+    name: stress ${{ matrix.n }}
+    runs-on: windows-latest
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix: { n: [1, 2, 3, 4, 5, 6] }
+    env: { UV_PYTHON: "3.14" }
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --locked
+      - run: for i in 1 2 3 4 5 6; do uv run pytest -v -n auto > out.txt 2>&1 || { tail -c 60000 out.txt; exit 1; }; tail -1 out.txt; done
