@@ -88,6 +88,12 @@ and `enter` opens it. Sensible defaults everywhere, so `enter` all the way throu
   clicked: that view's variables (`c`), the line that sets them all (`s`), a command to run then
   (`r`) and one through `prehole exec` (`e`); for `.env` the variables only. Below, what the local
   credentials are for; `v` shows the password, `g` makes new ones.
+  Nothing is offered that cannot work, and a gold line says why: a recipe's variables need one way
+  of signing in (read from their `{key}`, `{user}` and `{password}`), so behind another only curl is
+  shown; a shut proxy with port 0 has no address yet, so only the `exec` line is. Curl lines name
+  prehole's own certificate with `--cacert`. When prehole runs on Windows and a Unix shell is chosen
+  (WSL, Git Bash), lines say `prehole.exe`, a muted line links to the WSL guide, and there is no
+  curl `exec` line, as it needs `sh` on Windows.
 - *Backend sign-in* (OAuth) or *backend credentials* (headers): a line saying these go on every
   request to the backend and never reach a tool; then who, since when, a bar of the token's remaining
   life, when the session must end, `l` sign in, `u` refresh now, `o` sign out.
@@ -95,7 +101,9 @@ and `enter` opens it. Sensible defaults everywhere, so `enter` all the way throu
   `DELETE /api/x`, see the verdict and the rule while typing.
 - *Settings*: everything else, grouped, plain-language labels, each with one line of help. Saved
   and applied as you leave a field; errors in place. Tables (added headers, variables for tools)
-  are a three-line box with one entry per line. Each group names its table in the file and has
+  are a three-line box with one entry per line; entries left alone keep their exact value. A value a
+  box cannot show (a line break, a control or hidden character) disables it, and the help line says
+  where to edit the file. Each group names its table in the file and has
   `docs ↗`; the bottom right corner names the file key of the setting you are on, and `k` (`f1`
   while typing) or a click opens it in `docs/reference/configuration.md`, where every setting has
   an anchor and its label here (`tests/test_docs.py` holds the two together).

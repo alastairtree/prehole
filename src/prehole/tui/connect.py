@@ -156,7 +156,7 @@ class ConnectTab(VerticalScroll, can_focus=True):
     ConnectTab #notice {{ color: {style.GOLD}; margin-bottom: 1; }}
     ConnectTab.-short #notice {{ margin-bottom: 0; }}
     ConnectTab.-narrow #choosers {{ layout: vertical; }}
-    ConnectTab #wsl {{ width: auto; color: {style.MUTED}; padding: 0 2; }}
+    ConnectTab #wsl {{ width: 1fr; height: auto; color: {style.MUTED}; padding: 0 2; }}
     ConnectTab #wsl:hover {{ color: {style.AMBER}; }}
     ConnectTab #to-settings {{ width: auto; }}
     ConnectTab #to-settings:hover {{ background: {style.RIM}; }}
@@ -208,9 +208,7 @@ class ConnectTab(VerticalScroll, can_focus=True):
                 for kind, label in SHELL_NAMES.items():
                     yield Choice("shell", kind.value, label)
         yield Snippet("vars", "c")
-        yield DocsLink(
-            "", "in WSL's default network 127.0.0.1 is not Windows: see the guide ↗", id="wsl"
-        )
+        yield DocsLink("", "WSL's default network: 127.0.0.1 is not Windows. guide ↗", id="wsl")
         for what, key in (("set", "s"), ("run", "r"), ("exec", "e")):
             yield Snippet(what, key)
         yield Static(id="who", markup=False)
@@ -256,7 +254,7 @@ class ConnectTab(VerticalScroll, can_focus=True):
             what = f"“{_MODES[mode]}”"
             if mode == proxy.profile.local_auth.mode:
                 what = f"the key header “{header}”"
-            lines.append(f"{recipe.tool} needs {what}: set it in settings (5). This is curl.")
+            lines.append(f"{recipe.tool} needs {what}: see settings (5). This is curl.")
         if not proxy.port:
             lines.append(f"{_NO_PORT}.")
         notice = self.query_one("#notice", Static)
@@ -311,7 +309,7 @@ class ConnectTab(VerticalScroll, can_focus=True):
             run = shell.tool_line(recipe.example, kind)
             go = shell.exec_line(self.slug, recipe.exec_example, kind, self.system)
             if windows:
-                once = "or in one go, with the program installed on Windows"
+                once = "or in one go, run on the Windows side"
         else:
             trust = {"cacert": own_certificate(proxy), "system": self.system}
             run = shell.curl_line(mode, header, kind, **trust)

@@ -33,6 +33,10 @@ prehole exec github -- gh repo view cli/cli
 The *connect* tab shows both for each recipe, ready to copy, for PowerShell, bash, zsh and fish. ++t++ switches
 between the tool and plain `curl`, and ++o++ to the next shell.
 
+Each recipe's variables need one way of signing in to prehole: the username and password for Prefect,
+the key in its usual header for the others. If you change that in *settings*, the tab says so and
+shows `curl` only. Signing in with *nothing* works with all of them.
+
 ## The gh CLI
 
 `gh` has no setting for another address on plain HTTP. In a shell set up with `prehole env`, only `gh api` with a full address,

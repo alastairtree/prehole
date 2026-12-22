@@ -607,7 +607,7 @@ async def test_connect_for_wsl_beside_windows(store, backend, monkeypatch):
         await pilot.pause()
         assert 'eval "$(prehole.exe env gh --shell bash)"' in text_of(app, "#set")
         assert "prehole.exe exec gh -- gh repo" in text_of(app, "#exec")
-        assert "installed on Windows" in box(app, "exec").border_title
+        assert "on the Windows side" in box(app, "exec").border_title
         assert "127.0.0.1 is not Windows" in text_of(app, "#wsl")
         assert tab.query_one("#wsl").size.height == 1
         await pilot.click("#wsl")
@@ -672,7 +672,7 @@ async def test_settings_keep_what_was_not_changed(store, backend):
         assert store.load(slug).client.env == {**env, "NEW": "1"}
         # what a line cannot hold is left to the file
         locked = fields["client.exec_env"]
-        assert locked.query_one(TextArea).read_only and not locked.edited
+        assert locked.query_one(TextArea).disabled and not locked.edited
         said = str(locked.query_one(".help", Static).render())
         assert "line break" in said and f"profiles/{slug}.toml" in said
         assert "client.exec_env" in said

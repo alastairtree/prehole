@@ -374,7 +374,7 @@ class Field(Horizontal):
             keys = SettingsTab.CHOICE_KEYS
         elif s.kind.lines:
             control = TextArea(self.shown, soft_wrap=False, tab_behavior="focus", compact=True)
-            control.read_only = bool(self.locked)
+            control.disabled = bool(self.locked)
             keys = SettingsTab.LINES_KEYS
         else:
             control = flat(Input(self.shown, select_on_focus=False))
@@ -425,10 +425,9 @@ class Field(Horizontal):
                 box = self._box()
                 if isinstance(box, TextArea):
                     box.text = self.shown
-                    box.read_only = bool(self.locked)
                 else:
                     box.value = self.shown
-                    box.disabled = bool(self.locked)
+                box.disabled = bool(self.locked)  # not read-only: keys typed there would act
                 self.rest()
 
     @property
