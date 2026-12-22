@@ -6,10 +6,10 @@ Windows, with Python 3.11 to 3.15.
 ## 1. Install
 
 ```bash
-uv tool install git+https://github.com/alastairtree/prehole
+uv tool install prehole
 ```
 
-To try it without installing anything: `uvx --from git+https://github.com/alastairtree/prehole prehole`.
+To try it without installing anything: `uvx prehole`. To upgrade later: `uv tool upgrade prehole`.
 
 ## 2. Dig the first hole
 
@@ -66,6 +66,7 @@ start picks up where you left off.
 
 ## Next
 
+- [Windows, WSL and containers](guides/wsl-and-containers.md): one prehole for all of them
 - [Prefect behind single sign-on](guides/prefect.md)
 - [AI agents and other tools you half trust](guides/ai-agents.md)
 - [Every setting](reference/configuration.md)

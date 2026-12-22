@@ -56,6 +56,5 @@ prehole*. It is not a sandbox:
 - A tool that also has network access can go to the backend directly. It has no credential there,
   but block it at the network if that matters.
 
-For a container, start the proxy with `prehole set github listen.external=true` so that it can be
-reached from outside the machine's loopback, keep the local credentials on, and use HTTPS if the
-network in between is not yours.
+How a container reaches prehole is in [Windows, WSL and containers](wsl-and-containers.md). Keep the
+local credentials on, and use HTTPS if the network in between is not yours.

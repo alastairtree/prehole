@@ -54,9 +54,11 @@ nav:
       - The terminal: guides/terminal.md
       - Prefect behind single sign-on: guides/prefect.md
       - AI agents: guides/ai-agents.md
+      - Windows, WSL and containers: guides/wsl-and-containers.md
   - Reference:
       - Configuration: reference/configuration.md
       - Rules: reference/rules.md
   - Developing:
+      - Working on prehole: developing/contributing.md
       - Design: developing/design.md
       - Terminal UI design: developing/tui.md
