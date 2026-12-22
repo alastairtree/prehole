@@ -364,7 +364,7 @@ async def test_what_is_in_flight_survives_a_clear(store):
 
 async def test_settings_lead_to_the_docs(store, backend, monkeypatch):
     opened: list[str] = []
-    monkeypatch.setattr("webbrowser.open", lambda url: opened.append(url) or True)
+    monkeypatch.setattr("prehole.tui.app.browse", lambda url: opened.append(url) or True)
     slug = add(store, backend)
     app = PreholeApp(store)
     async with app.run_test(size=(120, 36)) as pilot:

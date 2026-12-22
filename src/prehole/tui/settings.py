@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import re
-import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from pydantic import ValidationError
 from rich.text import Text
-from textual import events, work
+from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, VerticalScroll
@@ -598,14 +595,5 @@ class SettingsTab(VerticalScroll, can_focus=True):
     def on_docs_link_asked(self, event: DocsLink.Asked) -> None:
         self.open_docs(event.fragment)
 
-    @work(group="docs")
-    async def open_docs(self, anchor: str) -> None:
-        url = docs_url(anchor)
-        opened = False
-        with contextlib.suppress(Exception):
-            opened = await asyncio.to_thread(webbrowser.open, url)
-        if opened:
-            self.notify("opening the docs in your browser", timeout=2)
-        else:
-            self.app.copy_to_clipboard(url)
-            self.notify(f"no browser here, so copied: {url}", markup=False, timeout=8)
+    def open_docs(self, anchor: str) -> None:
+        self.prehole.show_page(docs_url(anchor))

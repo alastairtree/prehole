@@ -16,7 +16,7 @@ from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.cache import LRUCache
-from textual.containers import Vertical
+from textual.containers import Horizontal, Vertical
 from textual.geometry import Size
 from textual.message import Message
 from textual.reactive import reactive
@@ -476,12 +476,30 @@ class Days(ModalScreen[date | str | None]):
         self.dismiss("live" if value == "live" else date.fromisoformat(value))
 
 
+class ClearLink(Static):
+    """`clear X` beside the summary: what the key does, where the eye and the mouse find it."""
+
+    DEFAULT_CSS = f"""
+    ClearLink {{ width: auto; height: 1; padding: 0 1; color: {style.MUTED}; }}
+    ClearLink:hover {{ background: {style.RIM}; color: {style.TEXT}; }}
+    """
+
+    def __init__(self) -> None:
+        super().__init__(Text.assemble(("clear", "underline"), " X"))
+
+    def on_click(self) -> None:
+        self.query_ancestor(TrafficTab).action_clear()
+
+
 class TrafficTab(Vertical):
     """The summary line, the filter and the list of one proxy's traffic."""
 
     DEFAULT_CSS = """
     TrafficTab { height: 1fr; }
-    TrafficTab #summary { height: 1; padding: 0 1; margin-bottom: 1; }
+    TrafficTab #top { height: 1; margin-bottom: 1; }
+    TrafficTab #summary {
+        width: 1fr; height: 1; padding: 0 1; text-wrap: nowrap; text-overflow: ellipsis;
+    }
     TrafficTab Input { display: none; margin: 0 1 1 1; }
     TrafficTab.filtering Input { display: block; }
     """
@@ -525,7 +543,9 @@ class TrafficTab(Vertical):
         return self.query_one(TrafficList)
 
     def compose(self) -> ComposeResult:
-        yield Static(id="summary")
+        with Horizontal(id="top"):
+            yield Static(id="summary")
+            yield ClearLink()
         box = flat(Input(placeholder="filter:  post 5xx refused slow ws /path", id="filter"))
         box.__dict__["KEYS"] = self.FILTER_KEYS
         yield box
@@ -608,6 +628,7 @@ class TrafficTab(Vertical):
     def summarise(self) -> None:
         line = Text(no_wrap=True, overflow="ellipsis")
         table = self.table
+        gap = "   " if self.size.width >= 100 else "  "  # `clear` needs its room at 80
         proxy = self.prehole.supervisor.proxies.get(self.slug)
         if self.day is not None:
             line.append(f"{self.day:%a %d %b}".lower(), f"bold {style.AMBER}")
@@ -617,18 +638,18 @@ class TrafficTab(Vertical):
         elif proxy is not None:
             stats = proxy.stats
             for method, count in stats.by_method.most_common(4):
-                line.append(method, style.method_style(method)).append(f" {count}   ", style.TEXT)
+                line.append(method, style.method_style(method)).append(f" {count}{gap}", style.TEXT)
             if stats.denied:
-                line.append(f"⊘ {stats.denied} refused   ", style.ROSE)
+                line.append(f"⊘ {stats.denied} refused{gap}", style.ROSE)
             if line:
                 line.append("│  ", style.RIM)
             for name in sorted(stats.by_class):
                 colour = style.status_style(int(name[0]) * 100)
-                line.append(name, colour).append(f" {stats.by_class[name]}   ", style.TEXT)
+                line.append(name, colour).append(f" {stats.by_class[name]}{gap}", style.TEXT)
             latency = stats.latency
             if latency.p50 is not None:
                 line.append("│  p50 ", style.MUTED).append(style.human_ms(latency.p50))
-                line.append("   p95 ", style.MUTED).append(style.human_ms(latency.p95))
+                line.append(f"{gap}p95 ", style.MUTED).append(style.human_ms(latency.p95))
         if table.words:
             found = Text.assemble(
                 (f"{len(table.shown)} of {len(table.items)}", style.AMBER),

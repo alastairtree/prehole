@@ -107,7 +107,7 @@ class Dig(DepthScreen):
     Dig ContentSwitcher { height: 1fr; }
     Dig TabPane { height: 1fr; padding: 1 0 0 0; }
     Dig.short TabPane { padding: 0; }
-    Dig.short TrafficTab #summary { margin: 0; }
+    Dig.short TrafficTab #top { margin: 0; }
     """
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("1", "tab('traffic')", "traffic"),
@@ -149,7 +149,7 @@ class Dig(DepthScreen):
 
     def on_mount(self) -> None:
         if self.proxy is None:
-            self.call_after_refresh(self.action_climb)
+            self.call_after_refresh(self._fall_out)
             return
         self._show()
         every(self, 1, self._show)

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import socket
-import webbrowser
 import zlib
 from contextlib import asynccontextmanager
 
@@ -46,7 +45,7 @@ async def browser(monkeypatch):
         loop.call_soon_threadsafe(asked.put_nowait, url)
         return True
 
-    monkeypatch.setattr(webbrowser, "open", open_)
+    monkeypatch.setattr("prehole.tui.app.browse", lambda url, wait=0: open_(url))
     return asked
 
 
@@ -206,6 +205,20 @@ async def test_escape_gives_the_port_back(store, idp, browser):
         with socket.socket() as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("127.0.0.1", port))
+
+
+async def test_sign_in_copies_the_address_nothing_could_open(store, idp, monkeypatch):
+    monkeypatch.setattr("prehole.tui.app.browse", lambda url, wait=0: False)
+    slug = oauth_profile(store, idp)
+    async with running(store) as (app, pilot):
+        await show(app, pilot, SignIn(slug))
+        deadline = asyncio.get_running_loop().time() + 5
+        while "code_challenge=" not in app.clipboard:
+            assert asyncio.get_running_loop().time() < deadline, "timed out"
+            await pilot.pause(0.05)
+        assert "copied" in text(app, "#status")
+        assert app.clipboard.startswith(text(app, "#address")[:40])
+        await pilot.press("escape")
 
 
 async def test_sign_in_without_a_browser_for_client_credentials(store, idp):

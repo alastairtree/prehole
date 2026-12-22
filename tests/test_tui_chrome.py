@@ -2,27 +2,31 @@
 
 from __future__ import annotations
 
+import socket
+import sys
 import time
-import webbrowser
 
 import pytest
 from rich.color import Color, ColorSystem
-from textual.widgets import Input, Static
+from textual.widgets import Input, Static, TabbedContent
 
 from prehole import DOCS_URL, style
 from prehole.paths import Home
 from prehole.profile import LocalAuth, Profile
 from prehole.store import Store
 from prehole.tui import hole as holes
-from prehole.tui.app import PreholeApp, _browse
+from prehole.tui.app import PreholeApp, browse
 from prehole.tui.base import DepthBar
 from prehole.tui.commands import commands
 from prehole.tui.dialogs import Confirm
 from prehole.tui.dig import Dig
 from prehole.tui.hole import Hole
 from prehole.tui.settings import Field
-from prehole.tui.surface import ALL_SHUT, DocsLink, Surface
+from prehole.tui.signin_tab import SignInTab
+from prehole.tui.surface import ALL_SHUT, PORT_TAKEN, DocsLink, Surface
+from prehole.tui.traffic import ClearLink
 from prehole.tui.where import Level, WhereAmI
+from prehole.tui.wizard import Wizard
 from prehole.tui.xterm import GREYS, DarkGreys, dark_grey, rgb_of
 
 BACKEND = "http://127.0.0.1:9"  # nothing is ever sent
@@ -305,18 +309,10 @@ async def test_on_256_colours_the_hole_has_its_own(store):
 # -- the docs ---------------------------------------------------------------------------------
 
 
-class Browser:
-    def __init__(self) -> None:
-        self.opened: list[str] = []
-
-    def open(self, url: str) -> None:
-        self.opened.append(url)
-
-
 @pytest.mark.parametrize("how", ["D", "click"])
 async def test_the_docs_open_from_the_surface(store, monkeypatch, how):
-    browser = Browser()
-    monkeypatch.setattr(webbrowser, "get", lambda: browser)
+    opened: list[str] = []
+    monkeypatch.setattr("prehole.tui.app.browse", lambda url: opened.append(url) or True)
     add(store, "Alpha")
     app = PreholeApp(store)
     async with app.run_test(size=(120, 36)) as pilot:
@@ -325,8 +321,8 @@ async def test_the_docs_open_from_the_surface(store, monkeypatch, how):
             await pilot.press("D")
         else:
             await pilot.click("#left DocsLink")
-        await until(pilot, lambda: browser.opened == [DOCS_URL])
-        assert any(note.message == DOCS_URL for note in app._notifications)
+        await until(pilot, lambda: any(n.message == DOCS_URL for n in app._notifications))
+        assert opened == [DOCS_URL]
         assert "open the docs" in [title for title, _, _ in commands(app)]
 
 
@@ -339,9 +335,159 @@ async def test_first_start_links_the_docs(store):
 
 
 def test_a_text_browser_is_not_let_near_the_terminal(monkeypatch):
-    opened: list[str] = []
-    lynx = webbrowser.GenericBrowser("lynx")
-    monkeypatch.setattr(lynx, "open", opened.append)
-    monkeypatch.setattr(webbrowser, "get", lambda: lynx)
-    _browse(DOCS_URL)
-    assert opened == []
+    monkeypatch.setenv("BROWSER", "lynx")
+    assert browse(DOCS_URL) is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in browser is a shell script")
+def test_what_the_browser_prints_stays_off_the_screen(tmp_path, monkeypatch, capfd):
+    seen = tmp_path / "seen"
+    script = tmp_path / "browser"
+    script.write_text(f'#!/bin/sh\necho noise; echo worse >&2\necho "$1" > "{seen}"\n')
+    script.chmod(0o700)
+    monkeypatch.setenv("BROWSER", str(script))
+    assert browse(DOCS_URL, wait=30) is True
+    assert seen.read_text().strip() == DOCS_URL
+    assert capfd.readouterr() == ("", "")
+
+
+async def test_the_address_is_copied_where_nothing_can_open_it(store, monkeypatch):
+    monkeypatch.setattr("prehole.tui.app.browse", lambda url: False)
+    add(store, "Alpha")
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        await pilot.press("D")
+        await until(pilot, lambda: app.clipboard == DOCS_URL)
+        await until(pilot, lambda: any("copied" in n.title for n in app._notifications))
+
+
+# -- a question that is taken away ------------------------------------------------------------
+
+
+async def asked(pilot, app: PreholeApp) -> None:
+    """Alpha's settings hold something that cannot be saved, and the climb asks about it."""
+    (await editing(pilot, app, "backend address")).value = "not an address"
+    await click_header(pilot, app, "surface")
+    await until(pilot, lambda: isinstance(app.screen, Confirm) and app.screen.query("#yes"))
+
+
+@pytest.mark.parametrize("how", ["removed elsewhere", "dug elsewhere"])
+async def test_climbing_still_works_after_its_question_is_taken_away(store, how):
+    add(store, "Alpha")
+    add(store, "Beta")
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        await asked(pilot, app)
+        if how == "removed elsewhere":
+            store.delete("alpha")
+            await app.supervisor.refresh()
+            await until(pilot, lambda: isinstance(app.screen, Surface))
+            await dug(pilot, app, "beta")
+        else:
+            app.dig("beta")
+            await until(pilot, lambda: isinstance(app.screen, Dig) and app.screen.slug == "beta")
+            await until(pilot, lambda: app.screen.query(DepthBar))
+            await pilot.pause()
+        await click_header(pilot, app, "surface")
+        await until(pilot, lambda: isinstance(app.screen, Surface))
+
+
+async def test_answering_no_goes_back_to_the_field(store):
+    add(store, "Alpha")
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        await asked(pilot, app)
+        await pilot.press("escape")
+        await until(pilot, lambda: isinstance(app.screen, Dig))
+        await until(pilot, lambda: getattr(app.focused, "value", "") == "not an address")
+
+
+# -- esc and what would be lost ---------------------------------------------------------------
+
+
+async def test_esc_asks_before_losing_an_invalid_setting(store):
+    add(store, "Alpha")
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        (await editing(pilot, app, "backend address")).value = "not an address"
+        dig = app.screen
+        await pilot.press("escape")  # out of the field
+        await until(pilot, lambda: app.focused is not None and app.focused.id is None)
+        await pilot.press("escape")
+        await until(pilot, lambda: isinstance(app.screen, Confirm) and app.screen.query("#no"))
+        await pilot.press("escape")
+        await until(pilot, lambda: app.screen is dig)
+
+
+async def test_esc_asks_before_losing_a_typed_secret(store):
+    add(store, "Alpha", headers={"set": {"X-Key": "{secret:key}"}})
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        await dug(pilot, app, "alpha", "signin")
+        await until(pilot, lambda: app.screen.query("SignInTab Input"))
+        box = app.screen.query_one("SignInTab Input", Input)
+        box.focus()
+        await pilot.press(*"sekret")
+        await pilot.press("escape")
+        await until(pilot, lambda: isinstance(app.focused, SignInTab))
+        await pilot.press("escape")
+        await until(pilot, lambda: isinstance(app.screen, Confirm) and app.screen.query("#yes"))
+        assert "sekret" not in str(app.screen.detail)
+        await pilot.click("#yes")
+        await until(pilot, lambda: isinstance(app.screen, Surface))
+
+
+async def test_the_wizard_asks_only_when_something_was_filled_in(store):
+    add(store, "Alpha")
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.new_proxy()
+        await until(pilot, lambda: isinstance(app.screen, Wizard) and app.focused is not None)
+        await click_header(pilot, app, "surface")
+        await until(pilot, lambda: isinstance(app.screen, Surface))
+        app.new_proxy()
+        await until(pilot, lambda: isinstance(app.screen, Wizard) and app.focused is not None)
+        await pilot.press(*"http://127.0.0.1:9")
+        await click_header(pilot, app, "surface")
+        await until(pilot, lambda: isinstance(app.screen, Confirm) and app.screen.query("#yes"))
+        await pilot.click("#yes")
+        await until(pilot, lambda: isinstance(app.screen, Surface))
+
+
+# -- clearing, and a port that is taken -------------------------------------------------------
+
+
+@pytest.mark.parametrize("size", [(120, 36), (80, 24)])
+async def test_the_traffic_tab_has_clear_to_click(store, size):
+    add(store, "Alpha")
+    app = PreholeApp(store)
+    async with app.run_test(size=size) as pilot:
+        await pilot.pause()
+        await dug(pilot, app, "alpha")
+        assert app.screen.query_one(TabbedContent).active == "traffic"
+        link = app.screen.query_one(ClearLink)
+        assert link.region.height == 1 and link.region.right <= size[0]
+        await pilot.click(ClearLink)
+        await until(pilot, lambda: any(n.message == "nothing to clear" for n in app._notifications))
+
+
+async def test_a_taken_port_is_not_said_to_open_with_space(store):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        listen = {"port": taken.getsockname()[1]}
+        add(store, "Alpha", listen=listen)
+        app = PreholeApp(store)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            tip = app.screen.query_one("#tip", Static)
+            await until(pilot, lambda: str(tip.render()) == PORT_TAKEN.plain)
+            await until(pilot, lambda: app.focused is not None)
+            keys = app.screen.keys_now()
+            assert ("e", "change port") in keys and "space" not in dict(keys)
