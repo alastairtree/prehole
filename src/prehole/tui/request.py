@@ -6,7 +6,6 @@ import base64
 import binascii
 import contextlib
 import json
-import shlex
 import ssl
 import time
 import zlib
@@ -41,6 +40,7 @@ from prehole.engine.policy import BadPath, PolicyEngine, rule_for
 from prehole.engine.server import ProxyState
 from prehole.logs.access import AccessEntry
 from prehole.profile import HEADER_NAME_RE, READ_METHODS, Profile
+from prehole.shell import Shell, curl, current, quote, variable
 from prehole.store import StoreError
 from prehole.tui.base import DepthScreen
 from prehole.tui.dialogs import Confirm
@@ -269,22 +269,6 @@ def side_view(side: Side, *, note: str = "") -> Text:
 # -- copying and sending again --------------------------------------------------------------
 
 
-def quote(text: str) -> str:
-    """One shell word; control characters are spelled out, so a paste cannot act on them."""
-    if all(c.isprintable() or c in "\n\t" for c in text):
-        return shlex.quote(text)
-    out = []
-    for byte in text.encode("utf-8", "surrogateescape"):
-        char = chr(byte)
-        if char in "\\'":
-            out.append("\\" + char)
-        elif 32 <= byte < 127:
-            out.append(char)
-        else:
-            out.append(f"\\x{byte:02x}")
-    return "$'" + "".join(out) + "'"
-
-
 def _own_headers(shot: Shot, profile: Profile) -> HeaderList:
     """The client's headers worth repeating: no credentials, nothing the sender works out."""
     local = profile.local_auth.header.lower() if profile.local_auth.mode == "header" else ""
@@ -314,20 +298,21 @@ def _body_to_repeat(shot: Shot) -> tuple[bytes, str]:
     return side.body, ""
 
 
-def curl_command(shot: Shot, profile: Profile, url: str) -> str:
+def curl_command(shot: Shot, profile: Profile, url: str, shell: Shell = Shell.bash) -> str:
     """The request as a curl command through the proxy, with the credentials as variables."""
-    words = ["curl"]
+    words = []
     if shot.method == "HEAD":
         words.append("-I")
     elif shot.method != "GET" or shot.request.size:
-        words += ["-X", quote(shot.method)]
+        words += ["-X", quote(shot.method, shell)]
     if any(c in shot.target for c in "[]{}"):
         words.append("-g")
     mode = profile.local_auth.mode
     if mode == "basic":
-        words += ["-u", '"$PREHOLE_USER:$PREHOLE_PASSWORD"']
+        user, password = (variable(f"PREHOLE_{name}", shell) for name in ("USER", "PASSWORD"))
+        words += ["-u", f'"{user}:{password}"']
     elif mode == "header":
-        words += ["-H", f'"{profile.local_auth.header}: $PREHOLE_KEY"']
+        words += ["-H", f'"{profile.local_auth.header}: {variable("PREHOLE_KEY", shell)}"']
     body, why = _body_to_repeat(shot)
     text = as_text(body) if body else ""
     notes = [why] if why else []
@@ -337,11 +322,9 @@ def curl_command(shot: Shot, profile: Profile, url: str) -> str:
     for name, value in headers:
         if name.lower() == "content-encoding" and not body.startswith(b"\x1f\x8b"):
             continue
-        words += ["-H", quote(f"{name}: {value}" if value else f"{name};")]
-    if body and text is not None:
-        words += ["--data-raw", quote(text)]
-    words.append(quote(url + shot.target))
-    command = " ".join(words)
+        words += ["-H", quote(f"{name}: {value}" if value else f"{name};", shell)]
+    words.append(quote(url + shot.target, shell))
+    command = curl(words, text or "", shell)
     if MASK in shot.target:
         notes.append(f"put the real value where the address says {MASK}")
     return "".join(f"# {note}\n" for note in notes) + command
@@ -533,7 +516,8 @@ class Request(DepthScreen):
         if self.shot.method == "WS":
             self._say("curl cannot repeat a websocket", severity="warning")
             return
-        self.prehole.copy(curl_command(self.shot, proxy.profile, proxy.url), "curl command")
+        command = curl_command(self.shot, proxy.profile, proxy.url, current())
+        self.prehole.copy(command, "curl command")
 
     def action_bytes(self) -> None:
         self.app.push_screen(Bytes(self.shot))

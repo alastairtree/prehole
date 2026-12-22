@@ -21,6 +21,7 @@ from prehole.auth.discovery import AuthError
 from prehole.auth.oauth import logout
 from prehole.secrets import Secrets
 from prehole.store import placeholders
+from prehole.tui.base import every
 from prehole.tui.dialogs import Confirm
 from prehole.tui.traffic import clean
 
@@ -104,7 +105,7 @@ class SignInTab(VerticalScroll, can_focus=True):
 
     def on_mount(self) -> None:
         self.refresh_view()
-        self.set_interval(1, self.refresh_view)
+        every(self, 1, self.refresh_view)
 
     def refresh_view(self) -> None:
         proxy = self.prehole.supervisor.proxies.get(self.slug)

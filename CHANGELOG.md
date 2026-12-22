@@ -11,6 +11,7 @@ The terminal. Run `prehole`.
 - Dig into a request: headers, highlighted bodies, copy as curl, send again, or make a rule of it.
 - A guided first start that finds out by itself how a backend signs in.
 - Field notes, for those who like to look around.
+- What is copied for a shell suits the one in use: PowerShell on Windows, and fish.
 - Python 3.15. Linux, macOS and Windows are all tested, on every Python.
 
 ## 0.1.0

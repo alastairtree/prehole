@@ -17,6 +17,7 @@ from prehole.engine.server import ProxyState
 from prehole.paths import Home
 from prehole.profile import Headers, LocalAuth, OAuth, Policy, Profile
 from prehole.secrets import Secrets, Token
+from prehole.shell import assign, current
 from prehole.store import Store
 from prehole.tui import card as cards
 from prehole.tui.app import PreholeApp
@@ -69,6 +70,7 @@ def surface_of(app: PreholeApp) -> Surface:
 
 def listening(port: int) -> bool:
     with socket.socket() as sock:
+        sock.settimeout(0.3)  # Windows tries a refused port again for two seconds
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
@@ -223,14 +225,15 @@ async def test_duplicate_and_remove_with_a_question(store, backend):
         await until(pilot, lambda: getattr(screen.focused, "slug", "") == "alpha")
 
 
-async def test_connect_copies_export_lines_and_share_holds_no_secret(store, backend):
+async def test_connect_copies_the_variables_and_share_holds_no_secret(store, backend):
     slug = add(store, "Alpha", backend, local_auth=LocalAuth(mode="basic"))
     app = PreholeApp(store)
     async with app.run_test(size=(120, 36)) as pilot:
         await until(pilot, lambda: isinstance(app.focused, ProxyCard))
         await pilot.press("c")
         secrets = store.secrets(slug)
-        assert f"export PREHOLE_PASSWORD={secrets.local_password}" in app.clipboard
+        expected = assign("PREHOLE_PASSWORD", secrets.local_password, current())
+        assert expected in app.clipboard.splitlines()
         await pilot.press("s")
         await until(pilot, lambda: type(app.screen).__name__ == "Info")
         await pilot.press("c")
@@ -426,3 +429,24 @@ def test_small_things():
     assert str(cards.sparkline([0, 1, 8])) == "▁▂█"
     assert len(TIPS) == 12
     assert all(len(line) <= 32 for tip in TIPS for line in tip.split("\n"))
+
+
+async def test_news_while_a_screen_is_built_or_taken_down_is_harmless(store, backend, monkeypatch):
+    """The timer that delivers news runs on its own, and may fire at any moment."""
+
+    deliver = PreholeApp._deliver
+
+    def with_news(app: PreholeApp) -> None:
+        app._waiting += [Event(EventKind.PROXY, slug) for slug in app.supervisor.proxies]
+        deliver(app)
+
+    monkeypatch.setattr(PreholeApp, "FPS", 120)
+    monkeypatch.setattr(PreholeApp, "_deliver", with_news)
+    for name in ("Alpha", "Beta", "Gamma"):
+        add(store, name, backend)
+    for _ in range(2):
+        app = PreholeApp(store)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await until(pilot, lambda app=app: isinstance(app.focused, ProxyCard))
+            await pilot.press("enter")
+            await until(pilot, lambda app=app: type(app.screen).__name__ == "Dig")

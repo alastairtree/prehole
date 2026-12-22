@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import shlex
 from typing import TYPE_CHECKING, ClassVar, cast
 
 from rich.text import Text
@@ -13,26 +12,16 @@ from textual.containers import VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Static
 
-from prehole import style
+from prehole import shell, style
 from prehole.secrets import Secrets
 from prehole.tui.dialogs import Confirm
-from prehole.tui.traffic import clean
 
 if TYPE_CHECKING:
     from prehole.tui.app import PreholeApp
     from prehole.tui.base import Keys
 
-_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_LINE = re.compile(r"(export |set -gx |\$env:)(\w+)(=| = | )(.*)", re.S)
 HIDDEN = "••••••••"
-
-
-def export_lines(env: dict[str, str]) -> str:
-    """`export NAME=value` lines, safe to paste into a shell."""
-    return "\n".join(
-        f"export {name}={shlex.quote(clean(value))}"
-        for name, value in env.items()
-        if _NAME.match(name)
-    )
 
 
 class ConnectTab(VerticalScroll, can_focus=True):
@@ -85,19 +74,20 @@ class ConnectTab(VerticalScroll, can_focus=True):
         self.refresh_view()
 
     def _command(self) -> str:
-        return f"prehole exec {self.slug} -- sh -c 'curl \"$PREHOLE_URL/\"'"
-
-    def _command_for_curl(self) -> str:
         proxy = self.prehole.supervisor.proxies.get(self.slug)
         mode = proxy.profile.local_auth.mode if proxy else "none"
-        if mode == "basic":
-            auth = '-u "$PREHOLE_USER:$PREHOLE_PASSWORD" '
-        elif mode == "header" and proxy:
-            auth = f'-H "{proxy.profile.local_auth.header}: $PREHOLE_KEY" '
+        here = shell.current()
+        user, password, key, url = (
+            shell.variable(f"PREHOLE_{name}", here) for name in ("USER", "PASSWORD", "KEY", "URL")
+        )
+        header = proxy.profile.local_auth.header if proxy else ""
+        if here is shell.Shell.powershell:  # without double quotes, which it loses on the way
+            auth = {"basic": f"-u {user}:{password} ", "header": f"-H ('{header}: ' + {key}) "}
+            inner = f"curl.exe {auth.get(mode, '')}{url}/"
         else:
-            auth = ""
-        inner = f'curl {auth}"$PREHOLE_URL/"'
-        return f"prehole exec {self.slug} -- sh -c {shlex.quote(inner)}"
+            auth = {"basic": f'-u "{user}:{password}" ', "header": f'-H "{header}: {key}" '}
+            inner = f'curl {auth.get(mode, "")}"{url}/"'
+        return f"prehole exec {self.slug} -- {shell.run_in(inner, here)}"
 
     def refresh_view(self) -> None:
         proxy = self.prehole.supervisor.proxies.get(self.slug)
@@ -106,19 +96,19 @@ class ConnectTab(VerticalScroll, can_focus=True):
         env = proxy.client_env()
         secret = {proxy.secrets.local_password, proxy.secrets.local_key} - {""}
         out = Text()
-        for line in export_lines(env).splitlines():
-            head, _, value = line.partition("=")
+        for line in shell.assignments(env, shell.current()):
+            match = _LINE.match(line)
+            assert match is not None  # noqa: S101
+            before, name, between, value = match.groups()
             if not self.revealed:
                 for word in secret:
                     value = value.replace(word, HIDDEN)
-            name = head.removeprefix("export ")
-            out.append("export ", style.MUTED).append(name, style.TEAL)
-            out.append("=", style.MUTED).append(value + "\n", style.TEXT)
+            out.append(before, style.MUTED).append(name, style.TEAL)
+            out.append(between, style.MUTED).append(value + "\n", style.TEXT)
         out.rstrip()
         self.query_one("#env", Static).update(out)
-        self.query_one("#run", Static).update(
-            Text.assemble(("$ ", style.MUTED), self._command_for_curl())
-        )
+        prompt = "> " if shell.current() is shell.Shell.powershell else "$ "
+        self.query_one("#run", Static).update(Text.assemble((prompt, style.MUTED), self._command()))
         mode = proxy.profile.local_auth.mode
         who = Text()
         if mode == "none":
@@ -135,10 +125,11 @@ class ConnectTab(VerticalScroll, can_focus=True):
     def action_copy(self) -> None:
         proxy = self.prehole.supervisor.proxies.get(self.slug)
         if proxy:
-            self.prehole.copy(export_lines(proxy.client_env()), "connection settings")
+            lines = shell.assignments(proxy.client_env(), shell.current())
+            self.prehole.copy("\n".join(lines) + "\n", "connection settings")
 
     def action_copy_exec(self) -> None:
-        self.prehole.copy(self._command_for_curl(), "command")
+        self.prehole.copy(self._command(), "command")
 
     def action_reveal(self) -> None:
         self.revealed = not self.revealed

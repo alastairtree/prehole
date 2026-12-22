@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, ClassVar, cast
 
 from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
+from textual.message_pump import MessagePump
 from textual.reactive import reactive
 from textual.screen import Screen
+from textual.timer import Timer
 from textual.widget import Widget
 
 from prehole.engine.events import Event
@@ -85,6 +87,16 @@ class KeyBar(Widget):
         for span, key in self._spans:
             if offset is not None and offset.x in span:
                 self.app.simulate_key(key)
+
+
+def every(node: MessagePump, seconds: float, callback: Callable[[], object]) -> Timer:
+    """Call back regularly, except while the app closes, when a widget may outlive its children."""
+
+    def tick() -> None:
+        if node.app.is_running:
+            callback()
+
+    return node.set_interval(seconds, tick)
 
 
 class DepthScreen(Screen[None]):

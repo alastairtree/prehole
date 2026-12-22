@@ -18,6 +18,7 @@ client ──> listener ──> host check ──> local auth ──> policy ─
 | --- | --- |
 | `profile.py`, `secrets.py`, `paths.py` | The data: a shareable profile, its private half, and where they live |
 | `store.py` | Loads, saves, duplicates, exports and imports profiles and secrets |
+| `shell.py` | Quoting and assignments for bash, zsh, fish and PowerShell: everything prehole offers to paste |
 | `recipes.py` | Ready-made starting points for well-known APIs. The only product-specific code |
 | `engine/policy.py` | Path checks and allow/deny/read-only rules |
 | `engine/rewrite.py`, `engine/masker.py` | Streaming replacement of backend URLs and echoed credentials in responses |

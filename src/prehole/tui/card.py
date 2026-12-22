@@ -7,7 +7,6 @@ do them the same way.
 from __future__ import annotations
 
 import os
-import shlex
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, ClassVar, cast
@@ -21,7 +20,7 @@ from textual.binding import Binding, BindingType
 from textual.containers import Horizontal
 from textual.widget import Widget
 
-from prehole import style
+from prehole import shell, style
 from prehole.auth.base import AuthState
 from prehole.engine.events import Event, EventKind, Verdict
 from prehole.engine.server import ProxyServer, ProxyState
@@ -252,7 +251,7 @@ def copy_env(app: PreholeApp, slug: str) -> None:
     if not proxy.port:
         app.notify("open it first: it picks its port when it opens", severity="warning")
         return
-    lines = [f"export {k}={shlex.quote(v)}" for k, v in proxy.client_env().items()]
+    lines = shell.assignments(proxy.client_env(), shell.current())
     app.copy("\n".join(lines) + "\n", "connection settings")
 
 

@@ -12,7 +12,7 @@ from prehole import style
 from prehole.engine.events import Event, EventKind
 from prehole.engine.supervisor import Supervisor
 from prehole.store import Store
-from prehole.tui.base import DepthScreen
+from prehole.tui.base import DepthScreen, every
 from prehole.tui.commands import ProxyCommands
 
 THEME = Theme(
@@ -81,7 +81,7 @@ class PreholeApp(App[None]):
         self.theme = "prehole"
         self.supervisor.bus.subscribe(self._waiting.append)
         await self.supervisor.start()
-        self.set_interval(1 / self.FPS, self._deliver)
+        every(self, 1 / self.FPS, self._deliver)
         from prehole.tui.surface import Surface
 
         await self.push_screen(Surface())
@@ -93,7 +93,8 @@ class PreholeApp(App[None]):
         about_proxies = any(e.kind in (EventKind.PROXY, EventKind.TOKEN) for e in events)
         # every level of the dig keeps up, so climbing back up shows the present
         for screen in self.screen_stack:
-            if isinstance(screen, DepthScreen):
+            # one that is still being built reads the present when it is done
+            if isinstance(screen, DepthScreen) and screen.is_mounted:
                 screen.traffic(events)
                 if about_proxies:
                     screen.refresh_bar()

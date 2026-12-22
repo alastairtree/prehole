@@ -18,6 +18,7 @@ from textual.binding import Binding, BindingType
 from textual.containers import Vertical
 from textual.geometry import Size
 from textual.message import Message
+from textual.reactive import reactive
 from textual.screen import ModalScreen
 from textual.scroll_view import ScrollView
 from textual.strip import Strip
@@ -30,6 +31,7 @@ from prehole.engine.events import Exchange, Verdict
 from prehole.engine.policy import METHODS
 from prehole.logs import reader
 from prehole.logs.access import AccessEntry
+from prehole.tui.base import every
 from prehole.tui.toggle import flat
 
 if TYPE_CHECKING:
@@ -117,13 +119,16 @@ def matches(item: Source, words: Iterable[str]) -> bool:
     return True
 
 
+MIN_NOTE = 12  # the notes column grows to the longest note seen; until then paths get the room
+
+
 class Columns:
     """How wide each column is at a given width."""
 
-    def __init__(self, width: int) -> None:
+    def __init__(self, width: int, note: int = 32) -> None:
         self.time, self.method, self.status, self.ms = 8, 6, 4, 6
         self.size = 7 if width >= 92 else 0
-        self.note = min(32, width * 28 // 100) if width >= 64 else 0
+        self.note = min(32, width * 28 // 100, note) if width >= 64 else 0
         used = self.time + self.method + self.status + self.ms + self.size + self.note
         gaps = 4 + bool(self.size) + bool(self.note)
         self.path = max(8, width - used - gaps * 2 - 2)
@@ -213,6 +218,7 @@ class TrafficList(ScrollView, can_focus=True):
         self.cursor = 0
         self.follow = True
         self.empty = Text("")
+        self.note_width = MIN_NOTE
         self.KEYS: Keys = []
         self._keys: set[int] = set()
 
@@ -248,6 +254,11 @@ class TrafficList(ScrollView, can_focus=True):
         current, before, top = self.current, self.cursor, self.scroll_offset.y
         words = self.words
         self.shown = [i for i in self.items if matches(i, words)] if words else list(self.items)
+        longest = max([self.note_width, *(len(note_of(i)[0]) for i in self.shown[-60:])])
+        if longest != self.note_width:
+            self.note_width = longest
+            for heading in self.screen.query(Heading):
+                heading.note = longest
         self.virtual_size = Size(0, len(self.shown))
         last = max(0, len(self.shown) - 1)
         if self.follow:
@@ -334,7 +345,7 @@ class TrafficList(ScrollView, can_focus=True):
             out.truncate(width, overflow="ellipsis")
             out.pad_left(max(0, (width - out.cell_len) // 2))
         elif index < len(self.shown):
-            out = row(self.shown[index], Columns(width))
+            out = row(self.shown[index], Columns(width, self.note_width))
             if index == self.cursor:
                 out.pad_right(max(0, width - out.cell_len))
                 out.stylize(Style(bgcolor=style.RIM if self.has_focus else style.PANEL))
@@ -352,8 +363,10 @@ class Heading(Widget):
 
     DEFAULT_CSS = f"Heading {{ height: 1; border-bottom: none; color: {style.MUTED}; }}"
 
+    note = reactive(MIN_NOTE)
+
     def render(self) -> Text:
-        return Columns(max(0, self.size.width - 1)).heading()
+        return Columns(max(0, self.size.width - 1), self.note).heading()
 
 
 class Days(ModalScreen[date | str | None]):
@@ -448,7 +461,7 @@ class TrafficTab(Vertical):
     def on_mount(self) -> None:
         self.table.KEYS = self.LIVE_KEYS
         self.go_live()
-        self.set_interval(0.5, self._tick)
+        every(self, 0.5, self._tick)
 
     def primary(self) -> Widget:
         return self.table

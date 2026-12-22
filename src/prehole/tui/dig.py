@@ -16,7 +16,7 @@ from textual.widgets import Input, Select, Static, TabbedContent, TabPane, Tabs,
 from prehole import style
 from prehole.engine.events import Event, EventKind, Exchange, Verdict
 from prehole.engine.server import ProxyServer, ProxyState
-from prehole.tui.base import DepthScreen
+from prehole.tui.base import DepthScreen, every
 from prehole.tui.card import backend_address, local_address, sparkline, token_line
 from prehole.tui.connect import ConnectTab
 from prehole.tui.lane import Lane
@@ -150,7 +150,7 @@ class Dig(DepthScreen):
             self.call_after_refresh(self.action_climb)
             return
         self._show()
-        self.set_interval(1, self._show)
+        every(self, 1, self._show)
         self.call_after_refresh(self._focus_tab)
         self.prehole.found("dig")
         self.refresh_keys()

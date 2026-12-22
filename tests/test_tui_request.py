@@ -5,13 +5,13 @@ from __future__ import annotations
 import gzip
 import json
 import shlex
-import shutil
 import subprocess
 import time
 
 import aiohttp
 import pytest
 from aiohttp import web
+from shells import BASH
 from textual.widgets import Static
 
 from prehole.engine.events import Body, Exchange
@@ -106,7 +106,8 @@ async def test_shows_copies_and_sends_again(store, backend):
         await pilot.press("y")
         words = shlex.split(app.clipboard)
         assert words[:2] == ["curl", "-X"] and "$PREHOLE_USER:$PREHOLE_PASSWORD" in words
-        assert password not in app.clipboard and words[-1].endswith("/api/flows/42")
+        assert password not in app.clipboard
+        assert any(word.endswith("/api/flows/42") for word in words)
 
         await pilot.press("p")
         await until(pilot, lambda: isinstance(app.screen, Confirm))
@@ -152,7 +153,7 @@ async def test_rules_from_a_request(store, backend):
         await until(pilot, lambda: store.load(slug).policy.deny == [])
 
 
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
+@pytest.mark.skipif(not BASH, reason="needs bash")
 def test_curl_quotes_what_clients_send():
     exchange = Exchange(
         "p",
@@ -171,13 +172,12 @@ def test_curl_quotes_what_clients_send():
     command = curl_command(shot_of(exchange), profile, "http://127.0.0.1:1")
     assert "\x1b" not in command and "Cookie" not in command and "@file" not in command
     assert '-H "X-API-Key: $PREHOLE_KEY"' in command
-    # ask a real shell what curl would be given; the payload is only an echo
     script = "curl() { printf '%s\\0' \"$@\"; }\n" + command
-    out = subprocess.run(["bash", "-c", script], capture_output=True, check=True).stdout
+    out = subprocess.run([BASH, "-c", script], capture_output=True, check=True).stdout
     words = out.decode().split("\0")[:-1]
     assert "X-Note: '; echo INJECTED #\x1b[2J" in words
     assert words[words.index("--data-raw") + 1] == "@/etc/passwd $(boom)"
-    assert words[-1] == "http://127.0.0.1:1/a'b;$(id)?q=`x`"
+    assert "http://127.0.0.1:1/a'b;$(id)?q=`x`" in words
 
 
 def test_bodies_are_cut_off_honestly_and_stay_harmless():

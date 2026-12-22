@@ -14,7 +14,7 @@ from textual.widgets import Static
 
 from prehole import style
 from prehole.engine.events import Event, EventKind, Verdict
-from prehole.tui.base import DepthScreen, Keys
+from prehole.tui.base import DepthScreen, Keys, every
 from prehole.tui.card import BrokenCard, Card, ProxyCard
 from prehole.tui.hole import Hole
 
@@ -101,9 +101,9 @@ class Surface(DepthScreen):
     def on_mount(self) -> None:
         self.set_class(self.app.size.width < WIDE, "narrow")
         self.reconcile()
-        self.set_interval(1, self._second)
-        self.set_interval(_TIP_SECONDS, self._next_tip)
-        self.set_interval(1.7, self._drip)
+        every(self, 1, self._second)
+        every(self, _TIP_SECONDS, self._next_tip)
+        every(self, 1.7, self._drip)
         super().on_mount()
 
     def on_resize(self) -> None:
