@@ -140,18 +140,22 @@ def _environment(client: ClientVars, url: str) -> dict[str, str]:
     # a corporate proxy must not be asked to reach this machine
     names = ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
     if any(env.get(n) for n in names):
-        for name in ("NO_PROXY", "no_proxy"):
-            kept = [p.strip() for p in env.get(name, "").split(",") if p.strip()]
-            if through:
-                # "localhost" covers *.localhost, which would send the tool straight past prehole
-                if "*" in kept:  # "no proxy at all": keep it that way for everything else
-                    for other in ("https_proxy", "all_proxy"):
-                        _drop(env, other)
-                kept = [p for p in kept if p != "*" and not _covers_localhost(p)]
-                local = ["127.0.0.1", "::1"]
-            else:
-                local = ["127.0.0.1", "localhost"]
-            env[name] = ",".join(dict.fromkeys([*kept, *local]))
+        # both spellings say the same: tools differ in which one they read first
+        said = f"{env.get('NO_PROXY', '')},{env.get('no_proxy', '')}"
+        kept = [p.strip() for p in said.split(",") if p.strip()]
+        if through:
+            # "localhost" covers *.localhost, which would send the tool straight past prehole
+            if "*" in kept:  # "no proxy at all": keep it that way for everything else
+                for other in ("https_proxy", "all_proxy"):
+                    _drop(env, other)
+            kept = [p for p in kept if p != "*" and not _covers_localhost(p)]
+            local = ["127.0.0.1", "::1"]
+        else:
+            local = ["127.0.0.1", "localhost"]
+        _drop(env, "no_proxy")  # Windows has one variable whatever the case
+        value = ",".join(dict.fromkeys([*kept, *local]))
+        for name in ("NO_PROXY",) if os.name == "nt" else ("NO_PROXY", "no_proxy"):
+            env[name] = value
     return env
 
 
