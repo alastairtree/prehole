@@ -125,6 +125,16 @@ def test_bodies_that_are_not_plainly_a_query(sent):
     assert not only_reads(sent)
 
 
+def test_the_depth_allowed_is_the_same_on_every_python():
+    def nested(depth: int, inside: bytes = b"") -> bytes:
+        # two levels are the request and its variables
+        lists = b"[" * (depth - 2) + inside + b"]" * (depth - 2)
+        return b'{"query": "{a}", "variables": {"v": ' + lists + b"}}"
+
+    assert only_reads(nested(100)) and not only_reads(nested(101))
+    assert only_reads(nested(100, b'"\\"' + b"[{" * 500 + b'"'))  # brackets in a string are text
+
+
 def test_a_batch_of_queries():
     assert only_reads(b'[{"query": "{a}"}, {"query": "query { b }"}]')
 

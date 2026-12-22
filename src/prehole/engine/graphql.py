@@ -32,6 +32,9 @@ _TOKEN = re.compile(
     """,
     re.VERBOSE,
 )
+# A JSON string, closed or not, or a bracket outside one
+_JSON_MARK = re.compile(rb'"(?:[^"\\]|\\.)*+"?|[\[{\]}]', re.DOTALL)
+_DEEPEST = 100  # far more than a person's variables, far less than any parser's own limit
 _CLOSERS = {"{": "}", "(": ")", "[": "]"}
 _Tokens = list[str]  # names and marks as written; a string is '"' and a number "0"
 
@@ -53,7 +56,7 @@ def json_only(headers: CIMultiDictProxy[str]) -> bool:
 
 def only_reads(body: bytes) -> bool:
     """Whether a request body is one or more GraphQL queries and nothing else."""
-    if len(body) > REPLAY_LIMIT:
+    if len(body) > REPLAY_LIMIT or _too_deep(body):
         return False
     try:
         data = json.loads(
@@ -63,6 +66,17 @@ def only_reads(body: bytes) -> bool:
         return False
     batch = data if isinstance(data, list) else [data]
     return bool(batch) and all(map(_is_query, batch))
+
+
+def _too_deep(body: bytes) -> bool:
+    """Whether the JSON nests so far that parsers, Python's own versions too, disagree on it."""
+    depth = 0
+    for match in _JSON_MARK.finditer(body):
+        mark = match[0]
+        depth += (mark in b"[{") - (mark in b"]}")
+        if depth > _DEEPEST:
+            return True
+    return False
 
 
 def _once_each(pairs: list[tuple[str, object]]) -> dict[str, object]:

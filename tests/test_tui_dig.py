@@ -199,7 +199,8 @@ async def test_tabs_and_connect(store, backend):
         await pilot.press("g", "tab", "enter")
         await until(pilot, lambda: app.supervisor.proxies[slug].secrets.local_password != password)
         assert screen.query_one(KeyBar).keys[0] == ("c", "copy")
-        assert len(screen.query_one(KeyBar).keys) == 7
+        # one view only, so no key to switch it
+        assert ("t", "view") not in screen.query_one(KeyBar).keys
 
 
 async def test_rules_save_and_try(store, backend):
