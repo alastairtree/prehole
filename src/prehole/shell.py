@@ -142,11 +142,24 @@ def _inside(text: str, shell: Shell) -> str:
     return re.sub(r'([$"\\]' + ("" if shell is Shell.fish else "|`") + ")", r"\\\1", text)
 
 
-def set_all(slug: str, shell: Shell, native: Shell) -> str:
+def beside_windows(shell: Shell, system: str = os.name) -> bool:
+    """Whether a Unix shell is wanted from a prehole that runs on Windows: WSL or Git Bash."""
+    return system == "nt" and shell in (Shell.bash, Shell.zsh, Shell.fish)
+
+
+def program(shell: Shell, system: str = os.name) -> str:
+    """What prehole is called in that shell: WSL only finds a Windows program by its .exe."""
+    return "prehole.exe" if beside_windows(shell, system) else "prehole"
+
+
+def set_all(slug: str, shell: Shell, native: Shell, system: str = os.name) -> str:
     """The one line that sets every variable; `native` is what `prehole env` picks by itself."""
     posix = (Shell.bash, Shell.zsh)
     same = shell is native or (shell in posix and native in posix)
-    env = f"prehole env {word(slug, shell)}" + ("" if same else f" --shell {shell}")
+    # from WSL the Windows prehole cannot see which shell asks, so it is always told
+    same = same and not beside_windows(shell, system)
+    env = f"{program(shell, system)} env {word(slug, shell)}"
+    env += "" if same else f" --shell {shell}"
     if shell is Shell.fish:
         return f"{env} | source"
     if shell is Shell.powershell:
@@ -161,7 +174,25 @@ def tool_line(template: str, shell: Shell) -> str:
     return _REFERENCE.sub(lambda match: variable(match[1], shell), template)
 
 
-def curl_line(mode: str, header: str, shell: Shell) -> str:
+def _ca_option(path: str, shell: Shell, system: str) -> str:
+    """The curl words that make it trust the certificate at `path`."""
+    if not path:
+        return ""
+    file = quote(path, shell)
+    if beside_windows(shell, system):  # WSL knows C:\ as /mnt/c, Git Bash takes it as it is
+        # asked for first: fish gives up on the whole line at an unknown command
+        found = "command -v wslpath >/dev/null 2>&1"
+        file = f'"$({found} && wslpath {file} || printf %s {file})"'
+    option = f"--cacert {file} "
+    if system == "nt" and shell is Shell.powershell:
+        # Windows' own curl looks for a revocation list, which such a certificate has none of
+        option += "--ssl-revoke-best-effort "
+    return option
+
+
+def curl_line(
+    mode: str, header: str, shell: Shell, *, cacert: str = "", system: str = os.name
+) -> str:
     """A first curl call, for a shell where the PREHOLE_ variables are set."""
     user, password, key, url = (
         variable(f"PREHOLE_{name}", shell) for name in ("USER", "PASSWORD", "KEY", "URL")
@@ -170,17 +201,29 @@ def curl_line(mode: str, header: str, shell: Shell) -> str:
         "basic": f'-u "{user}:{password}" ',
         "header": f'-H "{_inside(header, shell)}: {key}" ',
     }
-    program = "curl.exe" if shell is Shell.powershell else "curl"
-    return f'{program} {auth.get(mode, "")}"{url}/"'
+    curl_name = "curl.exe" if shell is Shell.powershell else "curl"
+    return f'{curl_name} {_ca_option(cacert, shell, system)}{auth.get(mode, "")}"{url}/"'
 
 
-def exec_line(slug: str, words: Iterable[str], shell: Shell) -> str:
+def exec_line(slug: str, words: Iterable[str], shell: Shell, system: str = os.name) -> str:
     """`prehole exec` of these words."""
+    words = list(words)
+    # as in tool_line, unless the program is run by Windows, which has `python`
+    if words[:1] == ["python"] and shell is not Shell.powershell and system != "nt":
+        words[0] = "python3"
     command = " ".join(word(w, shell) for w in words)
-    return f"prehole exec {word(slug, shell)} -- {command}"
+    return f"{program(shell, system)} exec {word(slug, shell)} -- {command}"
 
 
-def curl_exec(slug: str, mode: str, header: str, shell: Shell) -> str:
+def curl_exec(
+    slug: str,
+    mode: str,
+    header: str,
+    shell: Shell,
+    *,
+    cacert: str = "",
+    system: str = os.name,
+) -> str:
     """The same curl call through `prehole exec`, with nothing to set first."""
     if shell is Shell.powershell:  # without double quotes, which it loses on the way
         user, password, key, url = (
@@ -188,7 +231,7 @@ def curl_exec(slug: str, mode: str, header: str, shell: Shell) -> str:
         )
         header = re.sub("(['‘’‚‛])", r"\1\1", header)
         auth = {"basic": f"-u {user}:{password} ", "header": f"-H ('{header}: ' + {key}) "}
-        inner = f"curl.exe {auth.get(mode, '')}{url}/"
+        inner = f"curl.exe {_ca_option(cacert, shell, system)}{auth.get(mode, '')}{url}/"
     else:  # sh reads the inner line, whatever shell the outer one is typed into
-        inner = curl_line(mode, header, Shell.bash)
-    return f"prehole exec {word(slug, shell)} -- {run_in(inner, shell)}"
+        inner = curl_line(mode, header, Shell.bash, cacert=cacert, system=system)
+    return f"{program(shell, system)} exec {word(slug, shell)} -- {run_in(inner, shell)}"

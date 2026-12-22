@@ -82,6 +82,14 @@ class ClientVars:
         return {**self.tool, **self.general}
 
 
+def _unsent(transport: asyncio.WriteTransport) -> int:
+    """How many bytes the client has not taken yet."""
+    try:
+        return transport.get_write_buffer_size()
+    except AttributeError:  # what asyncio raises for a TLS connection that is already closed
+        return 0
+
+
 def _record(tracked: Tracked, response: web.Response) -> None:
     """Note in the exchange a response prehole made itself."""
     if isinstance(response.body, bytes):
@@ -260,8 +268,9 @@ class ProxyServer:
                 await asyncio.wait(running, timeout=_STOP_GRACE * 3)
         for connection in self._web.connections:
             transport = connection.transport
+            stuck = transport is not None and _unsent(transport)
             connection.force_close()
-            if transport is not None and transport.get_write_buffer_size():
+            if transport is not None and stuck:
                 transport.abort()
         await self.authenticator.close()
         await self._release()

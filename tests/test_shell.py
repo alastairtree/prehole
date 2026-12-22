@@ -157,11 +157,13 @@ async def offered(backend, home, tmp_path):
         profile = RECIPES[key].build(backend.url)
         profile.name = "my-api"
         profile.local_auth = profile.local_auth.model_copy(update=fields)
-        slug = store.create(profile, Secrets.generate())
+        # a port of its own on every start: tests run side by side
+        slug = store.create(profile, Secrets.generate(), assign_port=False)
         if prompts := RECIPES[key].secret_prompts:
             store.update_secrets(slug, lambda x: x.values.update({prompts[0].name: "REAL"}))
         server = ProxyServer(slug, store.load(slug), store.secrets(slug), home, Bus())
         await server.start()
+        assert not server.error, server.error
         servers.append(server)
         return slug, server
 
@@ -245,13 +247,16 @@ async def test_the_github_lines_with_the_real_gh(offered, backend, path, kind):
 def test_a_recipes_words_arrive_as_written(ask, path, kind, key):
     program, *words = RECIPES[key].exec_example
     line = shell.exec_line("my-api", RECIPES[key].exec_example, kind)
+    if program == "python" and kind is not Shell.powershell and os.name != "nt":
+        program = "python3"
     before, _, after = line.partition(f" -- {program} ")
-    assert before == "prehole exec my-api"
+    assert before == f"{shell.program(kind)} exec my-api"
     report = "REPORT " + after
     assert ask(path, kind, report)[0] == words
 
 
-def test_the_line_that_sets_everything():
+def test_the_line_that_sets_everything(monkeypatch):
+    monkeypatch.setattr(shell.set_all, "__defaults__", ("posix",))
     assert shell.set_all("gh", Shell.bash, Shell.bash) == 'eval "$(prehole env gh)"'
     assert shell.set_all("gh", Shell.bash, Shell.zsh) == 'eval "$(prehole env gh)"'
     assert shell.set_all("gh", Shell.bash, Shell.powershell) == (
@@ -271,6 +276,63 @@ def test_the_tool_lines():
     assert shell.tool_line(example, Shell.powershell) == 'gh api "${env:GITHUB_API_URL}/user"'
     assert shell.tool_line("python -c 1", Shell.bash) == "python3 -c 1"
     assert shell.tool_line("python -c 1", Shell.powershell) == "python -c 1"
+
+
+def test_exec_says_python3_where_there_may_be_no_python():
+    words = RECIPES["openai"].exec_example
+    assert " -- python3 -c " in shell.exec_line("o", words, Shell.bash, "posix")
+    assert " -- python '-c' " in shell.exec_line("o", words, Shell.powershell, "nt")
+    # from WSL or Git Bash it is Windows that runs it
+    assert " -- python -c " in shell.exec_line("o", words, Shell.bash, "nt")
+
+
+@pytest.mark.parametrize("kind", [Shell.bash, Shell.fish])
+def test_a_unix_shell_beside_a_windows_prehole(kind):
+    assert "prehole.exe env gh --shell " + kind in shell.set_all("gh", kind, kind, "nt")
+    assert shell.exec_line("gh", ["gh"], kind, "nt").startswith("prehole.exe exec gh ")
+    assert shell.exec_line("gh", ["gh"], kind, "posix").startswith("prehole exec gh ")
+    assert shell.set_all("gh", Shell.powershell, Shell.powershell, "nt").startswith("prehole env ")
+
+
+@pytest.mark.parametrize(("path", "kind"), TYPED)
+def test_a_windows_certificate_path_reaches_curl(ask, path, kind):
+    cert = r"C:\Users\Ada Lovelace\.prehole\certs\prehole.pem"
+    line = shell.curl_line("none", "", kind, cacert=cert, system="nt")
+    report = "REPORT " + line.partition(" ")[2]
+    words = ask(path, kind, report, PREHOLE_URL="https://127.0.0.1:1")[0]
+    assert words[:2] == ["--cacert", cert]  # there is no wslpath here, so it is as written
+    assert ("--ssl-revoke-best-effort" in words) == (kind is Shell.powershell)
+
+
+@pytest.mark.parametrize(("path", "kind"), TYPED)
+@pytest.mark.parametrize("mode", ["basic", "header"])
+async def test_curl_trusts_preholes_own_certificate(offered, backend, home, path, kind, mode):
+    if not shutil.which("curl"):
+        pytest.skip("no curl")
+    if kind is Shell.powershell and os.name == "nt":
+        pytest.skip("Windows' own curl has not been tried with it")
+    make, typed = offered
+    slug, server = await make("custom", mode=mode, header="X-Key")
+    await server.stop()
+    server.profile.listen.https = True
+    Store(home).update(slug, lambda p: setattr(p.listen, "https", True) or p)
+    await server.start()
+    cacert = str(home.certs / "prehole.pem")
+    lines = (
+        shell.set_all(slug, kind, Shell.dotenv),
+        shell.curl_line(mode, "X-Key", kind, cacert=cacert),
+    )
+    if kind is Shell.powershell:
+        lines = (lines[0], lines[1].replace("curl.exe", "curl"))
+    await typed(path, kind, *lines)
+    assert backend.seen[-1]["target"] == "/"
+    if kind is Shell.powershell and not shutil.which("powershell"):
+        return  # the exec line starts `powershell`, which is only Windows' name for it
+    await server.stop()  # exec brings its own
+    backend.seen.clear()
+    line = shell.curl_exec(slug, mode, "X-Key", kind, cacert=cacert)
+    await typed(path, kind, line.replace("curl.exe", "curl"))
+    assert backend.seen[-1]["target"] == "/"
 
 
 def test_docker_values_are_bare():

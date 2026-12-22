@@ -150,6 +150,27 @@ async def test_an_absolute_target_cannot_change_the_backend(start_proxy, backend
     assert backend.seen[-1]["target"] == "//evil.example/a"
 
 
+async def test_stopping_https_beside_connections_that_are_closing(start_proxy):
+    proxy = await start_proxy(local_auth=NONE, listen={"https": True})
+    trust = ssl.create_default_context()
+    trust.check_hostname, trust.verify_mode = False, ssl.CERT_NONE
+    writers = []
+    for _ in range(5):
+        reader, writer = await asyncio.open_connection("127.0.0.1", proxy.server.port, ssl=trust)
+        writer.write(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        assert (await reader.readline()).startswith(b"HTTP/1.1 200")  # so it is kept, and idle
+        writers.append(writer)
+    connections = list(proxy.server._web.connections)
+    assert len(connections) == 5
+    for connection in connections[:3]:
+        connection.transport.close()
+    connections[0].transport.close()  # now asyncio has let go of it
+    await proxy.server.stop()
+    assert proxy.server.state is ProxyState.STOPPED and proxy.server._web is None
+    for writer in writers:
+        writer.transport.abort()
+
+
 async def test_host_checks(start_proxy, backend):
     proxy = await start_proxy(local_auth=NONE)
     port = proxy.server.port

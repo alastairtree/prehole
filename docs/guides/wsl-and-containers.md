@@ -52,7 +52,10 @@ gh api "$GITHUB_API_URL/user"
 
 `prehole.exe` is the one installed on Windows: WSL can run Windows programs. Nothing needs installing
 in WSL. Instead of running it you can also copy the lines from the *connect* tab, with ++o++ on
-*bash / zsh*.
+*bash / zsh*: on Windows it says `prehole.exe` there.
+
+`prehole.exe exec` runs the command on the Windows side, with what is installed there. For a tool
+installed in WSL, set up the shell with `prehole.exe env` as above.
 
 !!! note
     Use `127.0.0.1` rather than `::1`: a mirrored network does not carry the IPv6 localhost address.

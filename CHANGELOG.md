@@ -19,6 +19,7 @@ Now on PyPI: `uv tool install prehole`.
   [GitHub, OpenAI and Anthropic](https://alastairtree.github.io/prehole/guides/tools/).
 - `prehole env --host` and `--shell docker`, for tools on the other side of WSL or in a container.
 - A long backend address in *settings* is no longer hidden by a scroll bar.
+- Shutting a proxy that serves https no longer fails when a connection has just closed.
 - Field notes are now the prehole exploration guide.
 - An imported profile can no longer set a variable to an address that is not the proxy's own.
 - Variables from a recipe are no longer copied into the profile, so they keep up with prehole.
