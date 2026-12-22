@@ -24,3 +24,10 @@
 .md-typeset .hero { text-align: center; }
 .md-typeset .hero h1 { font-size: 2.6rem; font-weight: 700; color: #e8e3f0; margin-bottom: .2em; }
 .md-typeset .hero p { font-size: 1.05rem; color: #b5adc6; }
+
+.md-typeset .md-button { color: #ffb454; border-color: #ffb454; font-size: .8rem; }
+.md-typeset .md-button--primary, .md-typeset .md-button:hover {
+  color: #0d0b14; background: #ffb454; border-color: #ffb454;
+}
+.md-typeset img { border-radius: 8px; }
+.shot { display: block; margin: 1.6rem auto; max-width: 1000px; width: 100%; }

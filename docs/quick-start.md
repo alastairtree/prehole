@@ -1,6 +1,7 @@
 # Quick start
 
-You need [uv](https://docs.astral.sh/uv/). It brings its own Python.
+You need [uv](https://docs.astral.sh/uv/). It brings its own Python. Prehole runs on Linux, macOS and
+Windows, with Python 3.11 to 3.15.
 
 ## 1. Install
 
@@ -43,6 +44,8 @@ To set up a whole shell instead, leave `prehole` open and run this in another te
 ```bash
 eval "$(prehole env github)"
 ```
+
+In PowerShell: `prehole env github | Out-String | Invoke-Expression`.
 
 ## 4. Watch
 

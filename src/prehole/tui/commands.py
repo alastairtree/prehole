@@ -1,0 +1,64 @@
+"""The command palette: every action, for every proxy."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from functools import partial
+from typing import TYPE_CHECKING, cast
+
+from textual.command import DiscoveryHit, Hit, Hits, Provider
+
+from prehole.engine.server import ProxyState
+from prehole.tui import card
+
+if TYPE_CHECKING:
+    from prehole.tui.app import PreholeApp
+
+Command = tuple[str, str, Callable[[], object]]  # title, one line of help, what to do
+
+
+def commands(app: PreholeApp) -> Iterator[Command]:
+    proxies = sorted(app.supervisor.proxies.items(), key=lambda item: item[1].profile.name.lower())
+    for slug, proxy in proxies:
+        name = proxy.profile.name
+        up = proxy.state is ProxyState.RUNNING
+        read_only = proxy.profile.policy.read_only
+        yield f"{name}: dig in", "watch its traffic", partial(app.dig, slug)
+        yield (
+            f"{name}: {'shut' if up else 'open'}",
+            "stop listening" if up else "start listening",
+            partial(card.toggle_open, app, slug),
+        )
+        if proxy.profile.oauth:
+            yield f"{name}: sign in", "in the browser", partial(card.sign_in, app, slug)
+        yield f"{name}: connect", "copy the settings for a tool", partial(card.copy_env, app, slug)
+        yield (
+            f"{name}: read-only {'off' if read_only else 'on'}",
+            "let writes through" if read_only else "refuse anything that writes",
+            partial(card.toggle_read_only, app, slug),
+        )
+        yield f"{name}: duplicate", "a second one like it", partial(card.duplicate, app, slug)
+        yield f"{name}: edit settings", "everything about it", partial(app.dig, slug, "settings")
+        yield f"{name}: share", "a link without any secrets", partial(card.share, app, slug)
+        yield f"{name}: fill in (remove)", "asks first", partial(card.remove, app, slug)
+    yield "new proxy", "dig a new hole", app.new_proxy
+    yield "field notes", "what you have found so far", app.action_field_notes
+    yield "motion on or off", "hold everything still", app.action_motion
+    yield "keys and marks", "the ? screen", app.action_guide
+    yield "quit", "shut every hole and leave", app.exit
+
+
+class ProxyCommands(Provider):
+    @property
+    def _app(self) -> PreholeApp:
+        return cast("PreholeApp", self.app)
+
+    async def discover(self) -> Hits:
+        for title, help_, run in commands(self._app):
+            yield DiscoveryHit(title, run, help=help_)
+
+    async def search(self, query: str) -> Hits:
+        matcher = self.matcher(query)
+        for title, help_, run in commands(self._app):
+            if score := matcher.match(title):
+                yield Hit(score, matcher.highlight(title), run, text=title, help=help_)

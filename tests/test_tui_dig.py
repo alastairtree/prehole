@@ -1,0 +1,292 @@
+"""Digging into one proxy: the real app, a real supervisor, a real backend."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import cast
+
+import aiohttp
+import pytest
+from aiohttp import web
+from fake_idp import FakeIdP
+from textual.widgets import Input, Static, TabbedContent, TextArea
+
+from prehole.auth.login import login
+from prehole.engine.events import Exchange
+from prehole.paths import Home
+from prehole.profile import Headers, LocalAuth, OAuth, Policy, Profile
+from prehole.store import Store
+from prehole.tui.app import PreholeApp
+from prehole.tui.base import KeyBar
+from prehole.tui.connect import HIDDEN, ConnectTab
+from prehole.tui.dig import Dig
+from prehole.tui.request import Request
+from prehole.tui.settings import Field, SettingsTab
+from prehole.tui.signin_tab import SignInTab
+from prehole.tui.toggle import Toggle
+from prehole.tui.traffic import CAP, Days, TrafficList, TrafficTab, clean, matches, row
+
+
+@pytest.fixture
+async def backend():
+    async def answer(request: web.Request) -> web.Response:
+        status = 500 if "boom" in request.path else 200
+        return web.json_response({"ok": True}, status=status)
+
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", answer)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    yield f"http://127.0.0.1:{runner.addresses[0][1]}"
+    await runner.cleanup()
+
+
+@pytest.fixture
+def store(tmp_path):
+    return Store(Home(tmp_path / "home"))
+
+
+def add(store: Store, url: str, **fields) -> str:
+    fields.setdefault("local_auth", LocalAuth(mode="none"))
+    return store.create(Profile(name="Echo", url=url, **fields), assign_port=False)
+
+
+async def until(pilot, condition, timeout: float = 8) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        await pilot.pause(0.05)
+
+
+async def dug(app: PreholeApp, pilot, slug: str, tab: str = "traffic") -> Dig:
+    await until(pilot, lambda: slug in app.supervisor.proxies)
+    app.dig(slug, tab)
+    await until(pilot, lambda: isinstance(app.screen, Dig) and app.screen.focused is not None)
+    return cast("Dig", app.screen)
+
+
+async def call(app: PreholeApp, slug: str, *requests: tuple[str, str]) -> None:
+    proxy = app.supervisor.proxies[slug]
+    async with aiohttp.ClientSession() as session:
+        for method, path in requests:
+            async with session.request(method, proxy.url + path) as response:
+                await response.read()
+
+
+def shown(app: PreholeApp) -> list[str]:
+    table = app.screen.query_one(TrafficList)
+    return [f"{e.method} {e.target}" for e in table.shown]
+
+
+def text_of(app: PreholeApp, selector: str) -> str:
+    return str(app.screen.query_one(selector, Static).render())
+
+
+async def test_traffic_arrives_filters_and_opens(store, backend):
+    slug = add(store, backend, policy=Policy(deny=["DELETE /api/**"]))
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: slug in app.supervisor.proxies)
+        await call(app, slug, ("GET", "/api/before"))
+        await dug(app, pilot, slug)
+        await call(app, slug, ("POST", "/api/flows"), ("DELETE", "/api/x"), ("GET", "/boom"))
+        await until(pilot, lambda: len(shown(app)) == 4)
+        table = app.screen.query_one(TrafficList)
+        lines = [row(e, _columns()).plain for e in table.shown]
+        assert "⊘ DELETE /api/**" in lines[2] and "500" in lines[3]
+
+        await pilot.press("slash", *"post")
+        assert shown(app) == ["POST /api/flows"]
+        await pilot.press("escape")
+        assert len(shown(app)) == 4
+
+        await pilot.press("enter")
+        await until(pilot, lambda: isinstance(app.screen, Request))
+        assert cast("Request", app.screen).crumb.startswith("#")
+        await pilot.press("escape", "escape")
+        await until(pilot, lambda: not isinstance(app.screen, Dig))
+
+
+def _columns():
+    from prehole.tui.traffic import Columns
+
+    return Columns(120)
+
+
+def test_filter_words():
+    slow = Exchange("p", "GET", "/api/flow_runs/1?refused", status=200, duration_ms=1500)
+    ws = Exchange("p", "WS", "/events", status=101, duration_ms=5000)
+    assert matches(slow, ["get", "2xx", "slow", "flow_runs"])
+    assert matches(slow, ["200"]) and not matches(slow, ["refused"])
+    assert matches(ws, ["ws"]) and not matches(ws, ["slow"])
+    assert not matches(slow, ["post"]) and not matches(slow, ["error"])
+
+
+def test_untrusted_text_cannot_drive_the_terminal():
+    assert clean("a\x1b[2J\x07‮b") == "a·[2J··b"
+    line = row(Exchange("p", "G\x1b", "/\x1b]0;x\x07[bold]"), _columns()).plain
+    assert line.isprintable() and "[bold]" in line
+
+
+async def test_a_flood_is_capped_and_the_cursor_stays(store, backend):
+    slug = add(store, backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await dug(app, pilot, slug)
+        tab = app.screen.query_one(TrafficTab)
+        table = tab.table
+        tab.arrived([Exchange(slug, "GET", f"/{n}", duration_ms=1) for n in range(CAP)])
+        assert table.follow and table.cursor == CAP - 1
+        await pilot.press("up", "up", "up")
+        here = table.current
+        assert not table.follow
+        started = time.monotonic()
+        for tick in range(30):  # two seconds of 300 requests a second
+            batch = [Exchange(slug, "GET", f"/{tick}/{n}", duration_ms=1) for n in range(20)]
+            tab.arrived(batch)
+        assert time.monotonic() - started < 1.5
+        assert len(table.shown) == CAP and table.current is here
+        await pilot.press("f")
+        assert table.follow and table.cursor == CAP - 1
+
+
+async def test_history_is_read_from_the_log(store, backend):
+    slug = add(store, backend, logging={"bodies": True})
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await dug(app, pilot, slug)
+        await call(app, slug, ("GET", "/api/logged"))
+        from prehole.logs import reader
+
+        await until(pilot, lambda: reader.har_entries(store.home, slug))
+        await pilot.press("h")
+        await until(pilot, lambda: isinstance(app.screen, Days))
+        await pilot.press("down", "enter")
+        await until(pilot, lambda: isinstance(app.screen, Dig))
+        tab = app.screen.query_one(TrafficTab)
+        await until(pilot, lambda: tab.day is not None and tab.table.shown)
+        assert shown(app) == ["GET /api/logged"]
+        await pilot.press("enter")
+        await until(pilot, lambda: isinstance(app.screen, Request))
+        shot = cast("Request", app.screen).shot
+        assert shot.captured and b"ok" in shot.response.body
+        await pilot.press("escape", "escape")
+        await until(pilot, lambda: tab.day is None)
+
+
+async def test_tabs_and_connect(store, backend):
+    slug = add(store, backend, local_auth=LocalAuth(mode="basic"))
+    app = PreholeApp(store)
+    async with app.run_test(size=(80, 24)) as pilot:
+        screen = await dug(app, pilot, slug)
+        await pilot.press("2")
+        await until(pilot, lambda: isinstance(screen.focused, ConnectTab))
+        password = app.supervisor.proxies[slug].secrets.local_password
+        assert HIDDEN in text_of(app, "#env") and password not in text_of(app, "#env")
+        await pilot.press("v")
+        assert password in text_of(app, "#env").replace("\n", "")
+        await pilot.press("c")
+        assert password in app.clipboard
+        await pilot.press("g", "tab", "enter")
+        await until(pilot, lambda: app.supervisor.proxies[slug].secrets.local_password != password)
+        assert screen.query_one(KeyBar).keys[0] == ("c", "copy env")
+
+
+async def test_rules_save_and_try(store, backend):
+    slug = add(store, backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        screen = await dug(app, pilot, slug, "rules")
+        screen.query_one("#try", Input).value = "DELETE /api/x"
+        await pilot.pause()
+        assert "goes through" in text_of(app, "#verdict")
+        screen.query_one("#deny", TextArea).text = "DELETE /api/**"
+        await pilot.pause()
+        assert "refused" in text_of(app, "#verdict")
+        await pilot.press("ctrl+s")
+        await until(pilot, lambda: store.load(slug).policy.deny == ["DELETE /api/**"])
+
+        screen.query_one("#allow", TextArea).text = "NOPE nonsense"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert screen.query_one("#allow").has_class("-bad")
+        assert store.load(slug).policy.allow == []
+
+        screen.query_one(Toggle).focus()
+        await pilot.press("space")
+        await until(pilot, lambda: app.supervisor.proxies[slug].profile.policy.read_only)
+
+
+async def test_settings_apply_and_explain(store, backend):
+    slug = add(store, backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        screen = await dug(app, pilot, slug, "settings")
+        tab = screen.query_one(SettingsTab)
+        fields = {f.setting.path: f for f in tab.query(Field)}
+        assert "oauth.issuer" not in fields
+
+        fields["name"].query_one(Input).focus()
+        fields["name"].query_one(Input).value = "Renamed"
+        await pilot.press("enter")
+        await until(pilot, lambda: app.supervisor.proxies[slug].profile.name == "Renamed")
+
+        port = fields["listen.port"]
+        port.query_one(Input).focus()
+        port.query_one(Input).value = "99999"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert "not saved" in str(port.query_one(".help", Static).render())
+        assert store.load(slug).listen.port == 0
+
+        fields["backend.mask_credentials"].query_one(Toggle).focus()
+        await pilot.press("space")
+        await until(pilot, lambda: not store.load(slug).backend.mask_credentials)
+        await pilot.press("escape")
+        assert screen.focused is tab
+
+
+async def test_a_secret_is_given_under_credentials(store, backend):
+    headers = Headers(set={"Authorization": "Bearer {secret:token}"})
+    slug = add(store, backend, headers=headers)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        screen = await dug(app, pilot, slug, "signin")
+        assert "missing" in text_of(app, "#card")
+        box = screen.query_one(SignInTab).query_one(Input)
+        box.focus()
+        box.value = "hunter2-hunter2"
+        await pilot.press("enter")
+        await until(pilot, lambda: store.secrets(slug).values.get("token") == "hunter2-hunter2")
+        await pilot.pause()
+        assert "hunter2" not in app.export_screenshot() and box.value == ""
+
+
+async def test_sign_in_tab_shows_refreshes_and_signs_out(store):
+    async with FakeIdP() as idp:
+        slug = add(store, "http://127.0.0.1:1", oauth=OAuth(issuer=idp.issuer, redirect_port=0))
+        urls: asyncio.Queue[str] = asyncio.Queue()
+        task = asyncio.create_task(
+            login(slug, store, open_browser=lambda url: False, on_url=urls.put_nowait)
+        )
+        async with aiohttp.ClientSession() as session, session.get(await urls.get()) as response:
+            await response.read()
+        await task
+        app = PreholeApp(store)
+        async with app.run_test(size=(120, 36)) as pilot:
+            screen = await dug(app, pilot, slug, "signin")
+            await until(pilot, lambda: "signed in as alice" in text_of(app, "#card"))
+            assert "━" in text_of(app, "#card")
+            token = store.secrets(slug).token
+            assert token is not None and token.access_token not in app.export_screenshot()
+            await pilot.press("u")
+            await until(
+                pilot,
+                lambda: store.secrets(slug).token.access_token != token.access_token,  # type: ignore[union-attr]
+            )
+            await pilot.press("o", "tab", "enter")
+            await until(pilot, lambda: store.secrets(slug).token is None)
+            await until(pilot, lambda: "sign-in needed" in text_of(app, "#card"))
+            assert screen.query_one(TabbedContent).active == "signin"

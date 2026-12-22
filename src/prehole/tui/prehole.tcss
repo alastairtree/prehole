@@ -1,0 +1,88 @@
+/* The shared look. Screens keep their own layout in DEFAULT_CSS; this file is only what every
+   widget of a kind should look like. $rim, $muted, $accent ... come from the theme (app.py),
+   whose colours are prehole.style's. Rules here win over any DEFAULT_CSS, so stay general. */
+
+Screen { background: $background; color: $foreground; }
+ModalScreen { background: $background 70%; }
+
+* {
+    scrollbar-size-vertical: 1;
+    scrollbar-size-horizontal: 1;
+}
+
+/* fields */
+Input {
+    border: round $rim;
+    background: $background;
+    padding: 0 1;
+    background-tint: transparent;
+}
+Input:focus { border: round $accent; background-tint: transparent; }
+Input.-invalid { border: round $error 60%; }
+Input.-invalid:focus { border: round $error; }
+Input > .input--placeholder { color: $muted 70%; }
+
+TextArea { border: round $rim; background: $background; padding: 0 1; }
+TextArea:focus { border: round $accent; background-tint: transparent; }
+
+Button {
+    height: 1;
+    min-width: 12;
+    border: none;
+    padding: 0 1;
+    background: $rim;
+    color: $foreground;
+    text-style: none;
+    background-tint: transparent;
+}
+Button:hover { background: $rim; color: $accent; }
+Button:focus { background: $accent; color: $background; text-style: bold; background-tint: transparent; }
+
+Switch { background: $panel; }
+
+/* tabs: words on a thin rule, the current one in amber */
+Tabs { background: $background; }
+Tab { color: $muted; padding: 0 2; }
+Tab.-active { color: $accent; text-style: bold; }
+Tab:hover { color: $foreground; }
+Tabs:focus .-active { background: $rim; color: $accent; }
+Underline > .underline--bar { color: $accent; background: $rim; }
+
+/* tables */
+DataTable { background: $background; background-tint: transparent; }
+DataTable:focus { background-tint: transparent; }
+DataTable > .datatable--header { background: $background; color: $muted; text-style: none; }
+DataTable > .datatable--header-hover { background: $background; color: $foreground; }
+DataTable > .datatable--cursor { background: $rim; text-style: none; }
+DataTable > .datatable--hover { background: $panel; }
+
+/* toasts */
+Toast {
+    background: $panel;
+    color: $foreground;
+    padding: 0 1;
+    border: round $rim;
+}
+Toast.-information { border: round $rim; }
+Toast.-warning { border: round $warning; }
+Toast.-error { border: round $error; }
+Toast .toast--title { color: $accent; text-style: bold; }
+ToastRack { margin-bottom: 1; }
+
+Tooltip { background: $panel; color: $foreground; border: round $rim; }
+
+/* the command palette */
+CommandPalette { background: $background 70%; }
+CommandPalette > Vertical { margin-top: 2; width: 80; max-width: 96%; background: $panel; }
+CommandPalette #--input { border: round $accent; }
+CommandPalette #--input.--list-visible { border-bottom: round $accent; }
+CommandPalette CommandInput, CommandPalette CommandInput:focus {
+    height: 1;
+    border: none;
+    padding: 0 1;
+    background: $panel;
+}
+CommandPalette SearchIcon { display: none; }
+CommandPalette #--results { border: none; }
+CommandPalette CommandList { background: $panel; border: round $rim; max-height: 70vh; }
+CommandPalette CommandList > .option-list--option-highlighted { background: $rim; }
