@@ -231,6 +231,18 @@ RAW = zlib.compress(b"hello", wbits=-15)
         ("gzip", gzip.compress(b"a") + b"trailing", b"a", False),
         ("gzip", gzip.compress(b"x" * 101), b"x" * 100, True),
     ],
+    # not made of the bodies: gzip puts the time in them, and all workers must find the same names
+    ids=[
+        "plain",
+        "gzip",
+        "two members",
+        "twice",
+        "raw deflate",
+        "deflate",
+        "not packed",
+        "trailing",
+        "too much",
+    ],
 )
 def test_a_body_is_unpacked_as_far_as_it_goes(encoding, body, data, cut):
     limit = 100 if cut else 1_000_000
