@@ -218,8 +218,9 @@ async def test_a_pasted_ssh_command_fills_the_settings_and_can_be_tested(
 
 async def test_a_request_the_tunnel_failed_says_so(store, ssh, backend, client):
     slug = add(store, ssh, backend, known=True, password="hunter2")
+    # long enough to sign in on a slow machine: a password that went unanswered is not sent again
     store.update(slug, lambda p: p.model_copy(update={"backend": p.backend.model_copy(
-        update={"connect_timeout": 0.5})}))  # fmt: skip
+        update={"connect_timeout": 3})}))  # fmt: skip
     app = PreholeApp(store)
     async with app.run_test(size=(120, 36)) as pilot:
         await until(pilot, lambda: state(app, slug) is TunnelState.OPEN)
