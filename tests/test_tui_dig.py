@@ -658,8 +658,10 @@ async def test_every_shell_can_be_clicked_on_a_narrow_screen(store, backend):
         await dug(app, pilot, slug, "connect")
         shell = app.screen.query_one("#shell", Segments)
         assert shell.region.right <= 60 and len(shell.options) == 4
-        for value, at in zip(shell.options, (5, 18, 24, 30), strict=True):
+        at = 3  # after the key, and into the first word
+        for value, label in shell.options.items():
             await pilot.click(shell, offset=(at, 0))
+            at += len(label) + 2
             await until(pilot, lambda value=value: shell.value == value)
 
 

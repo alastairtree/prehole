@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import struct
+import tempfile
 
 import asyncssh
 import pytest
@@ -301,10 +303,11 @@ async def agent_that_waits(path: str, blob: bytes, asked: list):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the agent is a named pipe there")
-async def test_a_touch_that_never_comes_asks_once(home, tmp_path, monkeypatch):
+async def test_a_touch_that_never_comes_asks_once(home, monkeypatch):
     held = asyncssh.generate_private_key("ssh-ed25519")
     asked: list = []
-    path = os.path.relpath(tmp_path / "a")  # a socket's path must be short
+    folder = tempfile.mkdtemp(dir="/tmp")  # macOS takes 104 characters, less than tmp_path has
+    path = f"{folder}/a"
     agent = await agent_that_waits(path, held.public_data, asked)
     monkeypatch.setenv("SSH_AUTH_SOCK", path)
     server = await serving(home, keys=[held], login_timeout=1.5)
@@ -318,6 +321,7 @@ async def test_a_touch_that_never_comes_asks_once(home, tmp_path, monkeypatch):
     finally:
         await pool.close()
         agent.close()
+        shutil.rmtree(folder)
         await server.stop()
 
 

@@ -596,8 +596,10 @@ class SettingsTab(VerticalScroll, can_focus=True):
         data = self._data()
         if data is None:
             return
+        label = self._delete_label()  # it may have been renamed
         for button in self.query("#delete-proxy").results(Button):
-            button.label = self._delete_label()  # it may have been renamed
+            if str(button.label) != label.plain:
+                button.label = label
         for field in self.query(Field):
             if field.edited or (field.has_pseudo_class("focus-within") and not field.is_text):
                 continue

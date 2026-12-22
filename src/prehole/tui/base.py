@@ -9,6 +9,8 @@ from rich.cells import cell_len
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
+from textual.css.query import NoMatches
+from textual.dom import DOMNode
 from textual.message_pump import MessagePump
 from textual.reactive import reactive
 from textual.screen import Screen
@@ -171,6 +173,15 @@ def every(node: MessagePump, seconds: float, callback: Callable[[], object]) -> 
     return node.set_interval(seconds, tick)
 
 
+def there(node: DOMNode, selector: str | type[Widget]) -> bool:
+    """Whether a node has such a part yet, or still: `query` would go through all of the screen."""
+    try:
+        node.query_one(selector)
+    except NoMatches:
+        return False
+    return True
+
+
 def takes_space(widget: Widget | None) -> bool:
     """Whether space is typed into it, or flips or opens it."""
     from prehole.tui.toggle import Toggle
@@ -252,11 +263,11 @@ class DepthScreen(Screen[None]):
         # in a text field `?` is typed, so it is not offered
         typing = isinstance(self.focused, Input | TextArea)
         more = () if typing else (("question_mark", "more"),)
-        for bar in self.query(KeyBar):
+        for bar in self.query_children(KeyBar):
             bar.keys = (*self.keys_now(), *more)
 
     def refresh_bar(self) -> None:
-        for bar in self.query(DepthBar):
+        for bar in self.query_children(DepthBar):
             bar.tick += 1
 
     def action_climb(self) -> None:

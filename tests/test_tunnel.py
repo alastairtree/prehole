@@ -340,7 +340,8 @@ async def test_requests_wait_for_the_server_to_come_back(start_proxy, client, ss
 async def test_a_server_that_is_not_there(start_proxy, client, ssh, backend):
     await ssh.stop()
     url = far(backend)
-    proxy = await start_proxy(url=url, tunnel=tunnel_to(ssh), backend={"connect_timeout": 0.5})
+    limit = 5 if os.name == "nt" else 0.5  # Windows takes 2 s to say that nothing listens
+    proxy = await start_proxy(url=url, tunnel=tunnel_to(ssh), backend={"connect_timeout": limit})
     async with client.get(proxy.url + "/", headers=proxy.auth) as response:
         assert response.status == 502
         assert response.headers["X-Prehole-Error"] == "tunnel_down"

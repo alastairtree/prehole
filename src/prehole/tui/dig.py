@@ -18,7 +18,7 @@ from prehole import style
 from prehole.engine.events import Event, EventKind, Exchange, Verdict
 from prehole.engine.server import ProxyServer, ProxyState
 from prehole.tui import tunnel
-from prehole.tui.base import DepthScreen, every, takes_space
+from prehole.tui.base import DepthScreen, every, takes_space, there
 from prehole.tui.card import (
     backend_address,
     local_address,
@@ -190,7 +190,7 @@ class Dig(DepthScreen):
 
     def _show(self) -> None:
         # a screen popped while it was being built has only some of its parts
-        if (proxy := self.proxy) and self.query(Lane):
+        if (proxy := self.proxy) and there(self, Lane):
             self.query_one(Mouth).show(proxy)
 
     def _fall_out(self) -> None:
@@ -213,7 +213,7 @@ class Dig(DepthScreen):
         return self.query_one(f"#{self.tab}", TabPane).children[0]
 
     def _focus_tab(self) -> None:
-        if not self.query("TabPane > *"):
+        if not there(self, "TabPane > *"):
             return
         pane = self._pane()
         if self.focused is None or pane not in self.focused.ancestors_with_self:
@@ -226,7 +226,7 @@ class Dig(DepthScreen):
 
     def light(self) -> None:
         """Light the tab while the page as a whole has the focus, and not something on it."""
-        if self.query("TabPane > *"):
+        if there(self, "TabPane > *"):
             self.set_class(self._on_page(self.focused), "at-tabs")
 
     def _on_page(self, focused: Widget | None) -> bool:
@@ -271,7 +271,7 @@ class Dig(DepthScreen):
         self.call_after_refresh(self._focus_tab)
 
     def on_tabbed_content_tab_activated(self) -> None:
-        if not self.query("TabPane > *"):
+        if not there(self, "TabPane > *"):
             return
         pane = self._pane()
         if refresh := getattr(pane, "refresh_view", None):
@@ -295,7 +295,7 @@ class Dig(DepthScreen):
     # -- what happens
 
     def traffic(self, events: list[Event]) -> None:
-        if not self.query(Lane) or not self.query("SettingsTab Field"):
+        if not there(self, Lane) or not there(self, "SettingsTab Field"):
             return  # not built yet, or being taken down
         lane = self.query_one(Lane)
         arrived: dict[int, Exchange] = {}
@@ -324,5 +324,6 @@ class Dig(DepthScreen):
                 return
             self._show()
             self.refresh_keys()  # open or shut
-            for kind in (ConnectTab, SignInTab, RulesTab, SettingsTab):
-                self.query_one(kind).refresh_view()
+            # the others are refreshed when they are opened
+            if refresh := getattr(self._pane(), "refresh_view", None):
+                refresh()
