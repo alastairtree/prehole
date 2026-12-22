@@ -40,9 +40,10 @@ def ask(tmp_path):
     report = tmp_path / "report.py"
     report.write_text(
         "import json, os, sys\n"
-        "stdin = '' if sys.stdin.isatty() else sys.stdin.buffer.read().decode('utf-8', 'replace')\n"
+        "last = sys.argv[-1]\n"
+        "sent = open(last[1:], encoding='utf-8', newline='').read() if last[0] == '@' else last\n"
         "env = {k: v for k, v in os.environ.items() if k.startswith('PH_')}\n"
-        "print(json.dumps([sys.argv[1:], env, stdin]))\n"
+        "print(json.dumps([sys.argv[1:], env, sent]))\n"
     )
 
     def run(path: str, kind: Shell, script: str, **env: str):
@@ -97,10 +98,12 @@ def test_a_real_shell_runs_the_curl_command(ask, path, kind, body):
     ]
     command = shell.curl([*words, shell.quote("http://h/a?b=1&c=$(id)", kind)], body, kind)
     command = command.replace("curl.exe" if kind is Shell.powershell else "curl", "REPORT", 1)
-    argv, _, stdin = ask(path, kind, command, PH_USER="me", PH_KEY="se cret")
+    argv, _, sent = ask(path, kind, command, PH_USER="me", PH_KEY="se cret")
     assert argv[:5] == ["-u", "me:se cret", "-H", "X: a 'b' $c", "http://h/a?b=1&c=$(id)"]
-    sent = stdin.replace("\r\n", "\n").removesuffix("\n") if argv[-1] == "@-" else argv[-1]
-    assert sent == body if body else len(argv) == 5
+    if body:
+        assert sent == body
+    else:
+        assert len(argv) == 5
 
 
 @pytest.mark.parametrize(("path", "kind"), REAL)

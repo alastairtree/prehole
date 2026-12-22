@@ -106,10 +106,11 @@ def curl(words: Iterable[str], body: str, shell: Shell) -> str:
     if shell is not Shell.powershell:
         data = ["--data-raw", quote(body, shell)] if body else []
         return " ".join(["curl", *words, *data])
-    # plain `curl` is something else in Windows PowerShell, which also mangles quotes in arguments
-    # and turns what it pipes into ASCII
+    # plain `curl` is something else in Windows PowerShell, which also mangles quotes in arguments,
+    # and adds a byte order mark to what it pipes: only a file gets the body there as it is
+    line = " ".join(["curl.exe", *words])
     if not body:
-        return " ".join(["curl.exe", *words])
-    option = "--data-binary" if re.search(r"[\r\n]", body) else "--data"  # drops the final newline
-    pipe = " ".join([quote(body, shell), "|", "curl.exe", *words, option, "'@-'"])
-    return f"& {{ $OutputEncoding = [Text.UTF8Encoding]::new($false); {pipe} }}"
+        return line
+    write = f"[IO.File]::WriteAllText($f, {quote(body, shell)})"
+    send = f'{line} --data-binary "@$f"'
+    return f"& {{ $f = New-TemporaryFile; try {{ {write}; {send} }} finally {{ Remove-Item $f }} }}"

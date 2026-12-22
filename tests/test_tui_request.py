@@ -90,7 +90,7 @@ def pane(app, which: str) -> str:
     return str(app.screen.query_one(f"#{which} Static", Static).render())
 
 
-async def test_shows_copies_and_sends_again(store, backend):
+async def test_shows_copies_and_sends_again(store, backend, monkeypatch):
     url, seen = backend
     slug = add(store, url)
     app = PreholeApp(store)
@@ -103,6 +103,7 @@ async def test_shows_copies_and_sends_again(store, backend):
         password = app.supervisor.proxies[slug].secrets.local_password
         assert password not in app.export_screenshot()
 
+        monkeypatch.setenv("SHELL", "/bin/bash")
         await pilot.press("y")
         words = shlex.split(app.clipboard)
         assert words[:2] == ["curl", "-X"] and "$PREHOLE_USER:$PREHOLE_PASSWORD" in words
