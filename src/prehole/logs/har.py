@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import contextlib
 import json
 import os
 import tempfile
@@ -248,18 +249,42 @@ def repair(path: Path) -> None:
     atomic_write(path, rewrite)
 
 
+def _write_all(handle: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(handle, view) :]
+
+
 def append_line(path: Path, line: bytes) -> None:
-    """Add an already serialised entry, overwriting the closing brackets."""
+    """Add an already serialised entry, overwriting the closing brackets.
+
+    If it cannot be written (a full disk), the file is put back as it was.
+    """
     repair(path)
     handle = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
-    with os.fdopen(handle, "r+b") as file:
-        size = os.fstat(file.fileno()).st_size
+    size = os.fstat(handle).st_size
+    try:
         if not size:
-            file.write(HEAD + b"\n" + line + TAIL)
+            _write_all(handle, HEAD + b"\n" + line + TAIL)
             return
-        file.seek(size - len(TAIL) - 1)
-        separator = b"\n" if file.read(1) == b"[" else b",\n"
-        file.write(separator + line + TAIL)
+        end = size - len(TAIL)
+        os.lseek(handle, end - 1, os.SEEK_SET)
+        separator = b"\n" if os.read(handle, 1) == b"[" else b",\n"
+        try:
+            _write_all(handle, separator + line + TAIL)
+        except OSError:
+            # the brackets first: they go where there already is room
+            with contextlib.suppress(OSError):
+                os.lseek(handle, end, os.SEEK_SET)
+                _write_all(handle, TAIL)
+            os.ftruncate(handle, size)
+            raise
+    except OSError:
+        if not size:
+            os.ftruncate(handle, 0)
+        raise
+    finally:
+        os.close(handle)
 
 
 def append(path: Path, entry: dict[str, Any]) -> None:

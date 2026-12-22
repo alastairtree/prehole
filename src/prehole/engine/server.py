@@ -22,7 +22,7 @@ from ..tls import TlsError, local_context
 from . import replies
 from .body import expects_continue
 from .events import Body, Bus, Event, EventKind, Exchange, Verdict
-from .exchange import Config, Tracked
+from .exchange import Config, Retention, Tracked
 from .forward import Forwarder
 from .headers import capture, mask_target, worth_masking
 from .listen import open_sockets, other_owner, remove_run_file, write_run_file
@@ -30,6 +30,7 @@ from .localauth import CHALLENGE, check_headers, cross_site, has_credential, loo
 from .policy import BadPath, PolicyEngine
 from .stats import Stats
 from .websocket import WebsocketRelay, is_websocket, refuse_redirects
+from .wire import clean
 
 _STOP_GRACE = 1.0
 _HISTORY = 1000
@@ -81,6 +82,8 @@ class ProxyServer:
         self.stats = Stats()
         self.history: deque[Exchange] = deque(maxlen=_HISTORY)
         self.active: dict[int, Exchange] = {}
+        self.retention = Retention(count=_HISTORY)
+        self._websockets: set[WebsocketRelay] = set()
         self.started_at: float | None = None
         self._config: Config | None = None
         self._port = profile.listen.port
@@ -163,7 +166,7 @@ class ProxyServer:
         context = local_context(listen, self.home) if listen.https else None
         self._session = new_session(self.profile.backend)
         self._session.trace_configs.append(refuse_redirects())
-        self._web = web.Server(
+        self._web = replies.Server(
             self._handle,
             handler_cancellation=True,  # a client that goes away ends its backend request
             access_log=None,
@@ -255,7 +258,19 @@ class ProxyServer:
             # the profile's rules were checked when it was validated
             self._config = Config(profile, secrets, PolicyEngine(profile.policy))
             self._announce("reconfigured")
+            for relay in list(self._websockets):
+                if not relay.allowed(self._config):
+                    relay.revoked.set()
         return False
+
+    def revoke_websockets(self) -> None:
+        """Close every open websocket with 1008, as when the profile is disabled."""
+        for relay in list(self._websockets):
+            relay.revoked.set()
+
+    def _current(self) -> Config:
+        assert self._config is not None  # noqa: S101
+        return self._config
 
     async def _handle(self, request: web.BaseRequest) -> web.StreamResponse:
         task = asyncio.current_task()
@@ -276,7 +291,7 @@ class ProxyServer:
         exchange = Exchange(
             profile=self.slug,
             method="WS" if websocket else request.method,
-            target=mask_target(request.raw_path, secrets),
+            target=clean(mask_target(request.raw_path, secrets)),
             client=request.remote or "",
             http_version=f"{request.version.major}.{request.version.minor}",
             request_headers=capture(request.headers, secrets, config.secret_headers()),
@@ -284,6 +299,12 @@ class ProxyServer:
             response_body=Body(limit),
         )
         tracked = Tracked(exchange, self._publish, secrets, config.secret_headers())
+        if tracked.request.decode(", ".join(request.headers.getall("Content-Encoding", []))):
+            exchange.request_headers = [
+                (name, value)
+                for name, value in exchange.request_headers
+                if name.lower() != "content-encoding"
+            ]
         self.active[exchange.id] = exchange
         self.history.append(exchange)
         tracked.emit(EventKind.STARTED)
@@ -310,6 +331,7 @@ class ProxyServer:
         finally:
             self.active.pop(exchange.id, None)
             tracked.finish()
+            self.retention.keep(exchange)  # after the logs have had the whole bodies
 
     async def _route(
         self, config: Config, request: web.BaseRequest, tracked: Tracked, websocket: bool
@@ -333,9 +355,19 @@ class ProxyServer:
 
         if len(request.headers.getall("Host", [])) > 1:
             return refuse(400, "bad_request", "More than one Host header")
+        codings = ",".join(request.headers.getall("Transfer-Encoding", [])).strip().lower()
+        if codings not in ("", "chunked"):
+            response = refuse(400, "bad_request", "Unsupported Transfer-Encoding")
+            response.force_close()
+            return response
         if not profile.listen.external and not loopback_host_ok(request.headers):
             return refuse(421, "misdirected", "The Host header does not name this machine")
         if auth.mode == "none" and cross_site(request.headers, self.scheme, self.port):
+            return refuse(403, "cross_site", "A page from another site may not use this proxy")
+
+        # a browser resends stored Basic credentials for any page that asks
+        site = request.headers.get("Sec-Fetch-Site", "").lower()
+        if auth.mode == "basic" and site in ("cross-site", "same-site"):
             return refuse(403, "cross_site", "A page from another site may not use this proxy")
 
         message_auth = (
@@ -384,5 +416,11 @@ class ProxyServer:
             self.scheme,
         )
         if websocket:
-            return await WebsocketRelay(*arguments, message_auth=message_auth).run()
+            relay = WebsocketRelay(
+                *arguments,
+                message_auth=message_auth,
+                current=self._current,
+                open_sockets=self._websockets,
+            )
+            return await relay.run()
         return await Forwarder(*arguments).run()

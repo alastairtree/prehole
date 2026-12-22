@@ -203,3 +203,32 @@ async def test_probe_untrusted_certificate(serve, tmp_path):
 async def test_probe_never_raises(url):
     result = await probe(url, Backend())
     assert not result.reachable and result.summary
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"token_endpoint_auth_methods_supported": 5},
+        {"token_endpoint": "https://[::1"},
+        {"authorization_endpoint": "https://x.example/\x1b]0;pwned\x07"},
+    ],
+)
+async def test_hostile_metadata_is_an_auth_error(idp, metadata):
+    idp.metadata = metadata
+    with pytest.raises(AuthError) as error:
+        await endpoints(OAuth(issuer=idp.issuer), Backend())
+    assert str(error.value).isprintable()
+
+
+async def test_deeply_nested_metadata(serve):
+    async def handler(request: web.Request) -> web.Response:
+        return web.Response(text="[" * 200000, content_type="application/json")
+
+    with pytest.raises(AuthError):
+        await endpoints(OAuth(issuer=await serve(handler)), Backend())
+
+
+async def test_control_characters_in_explicit_urls():
+    oauth = OAuth(authorize_url="http://127.0.0.1/a\x1b[2J", token_url="http://127.0.0.1/t")
+    with pytest.raises(AuthError, match="control characters"):
+        await endpoints(oauth, Backend())

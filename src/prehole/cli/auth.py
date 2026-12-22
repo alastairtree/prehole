@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from typing import TYPE_CHECKING, Annotated
+from urllib.parse import urlsplit
 
 import typer
 
@@ -32,6 +33,7 @@ from prehole.cli.common import (
 
 if TYPE_CHECKING:
     from prehole.auth.login import LoginFlow
+    from prehole.profile import OAuth
     from prehole.secrets import Secrets, Token
     from prehole.store import Store
 
@@ -82,27 +84,31 @@ async def _wait_for_browser(flow: LoginFlow) -> Token:
 
 
 async def _login(store: Store, slug: str, no_browser: bool) -> Token:
-    from prehole.auth.login import LoginFlow, login
+    from prehole.auth.login import LoginFlow, login, save_login
 
     profile = store.load(slug)
+    if profile.oauth and (hosts := _other_hosts(profile.oauth)):
+        print(f"Note: tokens will come from {printable(', '.join(hosts))}", flush=True)
     if profile.oauth is None or profile.oauth.flow != "browser":
         return await login(slug, store)
-
-    from prehole.auth.oauth import secrets_locked
 
     opener = (lambda url: False) if no_browser else None
     async with LoginFlow(slug, store, open_browser=opener) as flow:
         opened = "Your browser should be open. If not, visit" if flow.browser_opened else "Visit"
-        print(f"{opened}:\n\n  {flow.authorize_url}\n", flush=True)
+        print(f"{opened}:\n\n  {printable(flow.authorize_url)}\n", flush=True)
         note("Signed in elsewhere? Paste the address the browser ended on here.")
         token = await _wait_for_browser(flow)
 
-    def keep(current: Secrets) -> None:
-        current.token = token
-
-    async with secrets_locked(store, slug):
-        store.update_secrets(slug, keep)
+    await save_login(slug, store, token)
     return token
+
+
+def _other_hosts(oauth: OAuth) -> list[str]:
+    """Hosts a profile names for sign-in that are not its issuer's."""
+    if not oauth.issuer:
+        return []
+    named = (urlsplit(u).netloc for u in (oauth.authorize_url, oauth.token_url) if u)
+    return sorted(set(named) - {urlsplit(oauth.issuer).netloc})
 
 
 def login(

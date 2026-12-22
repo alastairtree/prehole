@@ -15,18 +15,28 @@ from multidict import CIMultiDict, CIMultiDictProxy
 
 from ..auth.base import Authenticator, SignInRequired
 from ..auth.oauth import ProviderUnavailable
-from ..net import proxy_for
+from ..net import UnsupportedProxyError, proxy_for
 from . import replies
 from .body import REPLAY_LIMIT, RequestBody
 from .events import Verdict
 from .exchange import Config, Tracked
-from .headers import UnresolvedPlaceholder, clean_cookie, end_to_end
-from .rewrite import Decoder, Masker, UrlRewriter, is_rewritable, is_text
+from .headers import (
+    UnresolvedPlaceholder,
+    clean_cookie,
+    end_to_end,
+    mask_text,
+    worth_masking,
+)
+from .rewrite import MASK, Decoder, Masker, UrlRewriter, is_rewritable, is_text
 from .signing import Signed, backend_url, shown_url, sign, sign_failure
+from .wire import has_control
 
 _UNDECODABLE = ("br", "zstd", "compress", "*")
 _ERRORS = (aiohttp.ClientError, OSError, ValueError)
-_SLICE = 16 * 1024  # compressed input decoded at a time, so a "bomb" cannot fill the memory
+_SLICE = 64 * 1024  # compressed input handed to the decoder at a time
+# headers that describe the exact bytes, which a transformed body no longer is
+_OF_THE_BYTES = ("Accept-Ranges", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest")
+_VALIDATORS = ("If-Match", "If-None-Match", "If-Range")
 
 Transform = Callable[[bytes, bool], Iterator[bytes]]
 
@@ -71,6 +81,7 @@ class Forwarder:
         rewrites = self.config.profile.backend.rewrite_urls
         if rewrites or (self.config.profile.backend.mask_credentials and signed.added):
             _limit_encodings(signed.headers)
+            _strengthen_validators(signed.headers)
         return signed
 
     async def _send(self, signed: Signed, body: RequestBody | None) -> aiohttp.ClientResponse:
@@ -94,6 +105,8 @@ class Forwarder:
                 upstream = _upstream(first)
                 if first.status == 401 and await self.authenticator.rejected(signed.auth):
                     upstream, signed = await self._retry(upstream, signed, body, open_responses)
+                if self._partial_text(upstream, signed) and (body is None or await body.complete()):
+                    upstream = await self._whole(upstream, signed, body, open_responses)
             except ProviderUnavailable:
                 raise
             except _ERRORS as error:
@@ -128,11 +141,41 @@ class Forwarder:
             if not await body.complete():
                 return _replayed(refused, bytes(saved)), signed
         refused.response.close()
+        sent_before = signed.added
         signed = await self._sign()
+        signed.added.extend(c for c in sent_before if c not in signed.added)
         response = await self._send(signed, body)
         open_responses.append(response)
         self.tracked.ex.retried = True
         return _upstream(response), signed
+
+    def _partial_text(self, upstream: Upstream, signed: Signed) -> bool:
+        """A piece of a body that would have to be changed: it cannot be done to a piece."""
+        if self.request.method != "GET" or upstream.status != 206:
+            return False
+        if "Range" not in signed.headers:
+            return False
+        backend = self.config.profile.backend
+        kind = upstream.headers.get("Content-Type", "")
+        if backend.rewrite_urls and is_rewritable(kind):
+            return True
+        signs = backend.mask_credentials and bool(signed.added)
+        return signs and (is_text(kind) or kind.lower().startswith("multipart/byteranges"))
+
+    async def _whole(
+        self,
+        partial: Upstream,
+        signed: Signed,
+        body: RequestBody | None,
+        open_responses: list[aiohttp.ClientResponse],
+    ) -> Upstream:
+        assert partial.response is not None  # noqa: S101
+        partial.response.close()
+        signed.headers.popall("Range", None)
+        signed.headers.popall("If-Range", None)
+        response = await self._send(signed, body)
+        open_responses.append(response)
+        return _upstream(response)
 
     def _unreachable(self, error: Exception) -> web.Response:
         if isinstance(error, TimeoutError):
@@ -143,6 +186,12 @@ class Forwarder:
         return replies.error(502, "backend_unreachable", why)
 
     async def _relay(self, upstream: Upstream, signed: Signed) -> web.StreamResponse:
+        if problem := unfit(upstream.reason, upstream.headers):
+            self.tracked.note(problem, Verdict.ERROR)
+            return replies.error(502, "bad_response", problem)
+        reason = upstream.reason
+        if self.config.profile.backend.mask_credentials:
+            reason = mask_text(reason, worth_masking(signed.added), MASK)
         headers, transform = prepare_response(
             self.config,
             self.request,
@@ -151,10 +200,10 @@ class Forwarder:
             upstream.headers,
             signed.added,
         )
-        response = replies.Relay(status=upstream.status, reason=upstream.reason)
+        response = replies.Relay(status=upstream.status, reason=reason)
         for name, value in headers.items():
             response.headers.add(name, value)
-        self.tracked.responded(upstream.status, upstream.reason, headers)
+        self.tracked.responded(upstream.status, reason, headers)
         await response.prepare(self.request)
         self.request.writer.send_headers()  # an event stream may not have a body for a while
         if self.request.method == "HEAD" or upstream.status in (204, 304):
@@ -249,6 +298,8 @@ def describe(error: Exception) -> str:
     if isinstance(error, aiohttp.ClientConnectorError):
         reason = error.os_error.strerror or type(error.os_error).__name__
         return f"cannot connect to {error.host}:{error.port}: {reason}"
+    if isinstance(error, UnsupportedProxyError):
+        return str(error)
     return type(error).__name__
 
 
@@ -265,6 +316,25 @@ def _limit_encodings(headers: CIMultiDict[str]) -> None:
     ]
     headers.popall("Accept-Encoding")
     headers["Accept-Encoding"] = ", ".join(filter(None, kept)) or "identity"
+
+
+def unfit(reason: str, headers: CIMultiDictProxy[str] | CIMultiDict[str]) -> str:
+    """Why a backend's response head cannot be passed on, or "" if it can."""
+    codings = ",".join(headers.getall("Transfer-Encoding", [])).strip().lower()
+    if codings not in ("", "chunked"):
+        return "the backend used a Transfer-Encoding prehole cannot undo"
+    if has_control(reason) or any(has_control(k) or has_control(v) for k, v in headers.items()):
+        return "the backend sent a control character in a header"
+    return ""
+
+
+def _strengthen_validators(headers: CIMultiDict[str]) -> None:
+    """Undo the W/ that was put on the backend's ETag, so it recognises its own tag."""
+    for name in _VALIDATORS:
+        if values := headers.getall(name, []):
+            headers.popall(name)
+            for value in values:
+                headers.add(name, value.replace('W/"', '"'))
 
 
 def prepare_response(
@@ -299,25 +369,38 @@ def prepare_response(
 
     content_type = headers.get("Content-Type", "")
     rewrite = rewriter is not None and is_rewritable(content_type)
-    mask = bool(masker) and is_text(content_type)
-    if not (rewrite or mask) or status in (204, 304):
+    textual = rewrite or (bool(masker) and is_text(content_type))
+    if textual:
+        for name in _OF_THE_BYTES:
+            headers.popall(name, None)
+        if (etag := headers.get("ETag", "")).startswith('"'):
+            headers["ETag"] = f"W/{etag}"
+    # a credential can be echoed in a body of any type, so all of them are searched
+    if not (rewrite or masker) or status in (204, 304):
         return headers, None
-    decoder = Decoder.for_encoding(", ".join(headers.getall("Content-Encoding", [])))
+    if request.method == "HEAD" and not textual:
+        return headers, None
+    encodings = ", ".join(headers.getall("Content-Encoding", []))
+    if status == 206 and encodings.strip().lower() not in ("", "identity"):
+        return headers, None  # the middle of a compressed stream cannot be decoded
+    decoder = Decoder.for_encoding(encodings)
     if decoder is None:
         return headers, None
     headers.popall("Content-Encoding", None)
     headers.popall("Content-Length", None)
     stages = []
-    if mask:
+    if masker:
         stages.append(masker.stream())
     if rewrite and rewriter is not None:
         stages.append(rewriter.stream())
 
     def transform(chunk: bytes, end: bool) -> Iterator[bytes]:
         for start in range(0, len(chunk), _SLICE):
-            yield through(decoder.feed(chunk[start : start + _SLICE]), False)
+            for piece in decoder.pieces(chunk[start : start + _SLICE]):
+                yield through(piece, False)
         if end:
-            yield through(decoder.flush(), True)
+            decoder.flush()
+            yield through(b"", True)
 
     def through(data: bytes, end: bool) -> bytes:
         for stage in stages:

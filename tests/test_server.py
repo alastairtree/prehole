@@ -383,12 +383,19 @@ async def test_large_bodies_are_streamed_both_ways(start_proxy, client, backend)
 
     backend.routes["/m"] = mirror
     proxy = await start_proxy(local_auth=NONE, logging={"bodies": True, "max_mb": 1})
+    captured = []
+    proxy.server.bus.subscribe(
+        lambda e: (
+            e.kind is EventKind.FINISHED and captured.append(len(e.exchange.response_body.data))
+        )
+    )
     payload = os.urandom(3 * 1024 * 1024)
     async with client.post(proxy.url + "/m", data=payload) as response:
         assert await response.read() == payload
     exchange = (await proxy.done())[0]
     assert exchange.request_body.size == len(payload)
-    assert len(exchange.response_body.data) == 1024 * 1024 // 4
+    assert captured == [1024 * 1024 // 4]  # what the logs got
+    assert len(exchange.response_body.data) == 64 * 1024  # what the history keeps
     assert exchange.response_body.truncated
 
 
@@ -599,6 +606,18 @@ async def test_a_rejected_token_is_refreshed_and_the_request_sent_again(
     assert "token-number" not in str(exchange)
 
 
+async def test_after_a_retry_the_token_that_was_refused_is_masked_too(start_proxy, client, backend):
+    async def handler(request):
+        if request.headers["Authorization"].endswith("-1"):
+            return web.Response(status=401)
+        return web.Response(text="was token-number-1, is token-number-2")
+
+    backend.routes["/t"] = handler
+    proxy = await start_proxy(Tokens(), local_auth=NONE)
+    async with client.get(proxy.url + "/t") as response:
+        assert await response.text() == "was [masked by prehole], is [masked by prehole]"
+
+
 async def test_a_long_body_is_not_sent_again(start_proxy, client, backend):
     bodies = picky(backend)
     proxy = await start_proxy(Tokens(), local_auth=NONE)
@@ -750,3 +769,13 @@ def test_client_env(home):
     }
     profile.local_auth.mode = "header"
     assert server.client_env()["PREHOLE_KEY"] == "k"
+
+
+async def test_a_socks_proxy_in_the_environment_is_explained(start_proxy, client, monkeypatch):
+    for name in ("no_proxy", "NO_PROXY", "all_proxy", "http_proxy", "HTTP_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1")
+    proxy = await start_proxy(url="http://backend.example.test", local_auth=NONE)
+    async with client.get(proxy.url + "/x") as response:
+        assert response.status == 502
+        assert "SOCKS" in (await response.json())["message"]

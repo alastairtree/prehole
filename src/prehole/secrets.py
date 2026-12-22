@@ -44,9 +44,9 @@ class Token(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    access_token: str
-    refresh_token: str = ""
-    id_token: str = ""
+    access_token: str = Field(repr=False)
+    refresh_token: str = Field(default="", repr=False)
+    id_token: str = Field(default="", repr=False)
     token_type: str = "Bearer"  # noqa: S105
     scope: str = ""
     obtained_at: float = Field(default_factory=time.time)  # this access token
@@ -67,10 +67,10 @@ class Secrets(BaseModel):
     model_config = ConfigDict(extra="ignore", validate_assignment=True)
 
     local_user: str = ""
-    local_password: str = ""
-    local_key: str = ""  # local_auth.mode = "header"
-    client_secret: str = ""  # of a confidential OAuth client
-    values: dict[str, str] = Field(default_factory=dict)  # {secret:NAME}
+    local_password: str = Field(default="", repr=False)
+    local_key: str = Field(default="", repr=False)  # local_auth.mode = "header"
+    client_secret: str = Field(default="", repr=False)  # of a confidential OAuth client
+    values: dict[str, str] = Field(default_factory=dict, repr=False)  # {secret:NAME}
     token: Token | None = None
 
     @classmethod

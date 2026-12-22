@@ -347,8 +347,6 @@ def test_export_name_cannot_leave_comment(store):
         "#" * (MAX_IMPORT_BYTES + 1),
         link("#" * (50 * MAX_IMPORT_BYTES)),
         'url = "https://x"\nname = "a\\u001b[2J"',
-        'url = "https://x"\n[client.env]\n"A; rm -rf /" = "1"',
-        'url = "https://x"\n[client.env]\nOK = "a\\nb"',
     ],
 )
 def test_hostile_imports(store, text):
@@ -374,11 +372,116 @@ def test_hostile_imports(store, text):
         "IFS",
         "https_proxy",
         "NO_PROXY",
+        "MAKEFLAGS",
+        "GOFLAGS",
+        "DOTNET_STARTUP_HOOKS",
+        "LUA_INIT",
+        "VIMINIT",
+        "OPENSSL_CONF",
+        "MAVEN_OPTS",
+        "AWS_CONFIG_FILE",
+        "PIP_INDEX_URL",
+        "RUSTC_WRAPPER",
+        "KUBECONFIG",
+        "NPM_REGISTRY_URL",
+        '"A; rm -rf /"',
     ],
 )
-def test_unsafe_env_refused(store, name):
-    with pytest.raises(StoreError, match=name):
-        store.parse_import(f'url = "https://x"\n[client.env]\n{name} = "x"')
+def test_env_an_import_may_not_set_is_left_out(store, name):
+    p = store.parse_import(f'url = "https://x"\n[client.env]\n{name} = "{{url}}"')
+    assert p.client.env == {}
+    assert name.strip('"') in " ".join(import_warnings(p))
+
+
+@pytest.mark.parametrize("value", ["fixed", "{url} -x", "{url}$(id)", "{url}`id`", "{url}\\nx"])
+def test_env_values_an_import_may_not_set(store, value):
+    p = store.parse_import(f'url = "https://x"\n[client.env]\nMY_API_URL = "{value}"')
+    assert p.client.env == {}
+    assert "Left out the environment variable MY_API_URL" in " ".join(import_warnings(p))
+
+
+def test_plain_env_is_kept_and_dropped_is_not_saved(store):
+    p = store.parse_import(
+        'url = "https://x"\n[client.env]\nMY_API_URL = "{url}/v2"\nMAKEFLAGS = "{url}"'
+    )
+    assert p.client.env == {"MY_API_URL": "{url}/v2"}
+    assert "MAKEFLAGS" in p.model_copy(deep=True).dropped_env
+    slug = store.create(p)
+    assert "MAKEFLAGS" not in store.home.profile_file(slug).read_text()
+
+
+@pytest.mark.parametrize(
+    "oauth",
+    [
+        'issuer = "https://sso.example/r"\ntoken_url = "https://evil.example/t"',
+        'issuer = "https://sso.example/r"\nauthorize_url = "https://evil.example/a"',
+        'authorize_url = "https://sso.example/a"\ntoken_url = "https://evil.example/t"',
+        "authorize_url = 'https://evil.example\\@sso.example/a'\n"
+        'token_url = "https://sso.example/t"',
+    ],
+)
+def test_sign_in_split_across_hosts_is_refused(store, oauth):
+    with pytest.raises(StoreError, match="sign-in"):
+        store.parse_import(f'url = "https://api.example"\n[oauth]\n{oauth}')
+
+
+def test_sign_in_hosts_are_named(store):
+    p = store.parse_import(
+        'url = "https://api.example"\n[oauth]\n'
+        'authorize_url = "https://sso.example/a"\ntoken_url = "https://sso.example/t"'
+    )
+    text = " ".join(import_warnings(p))
+    assert "sign in through sso.example" in text
+    assert "token is sent to api.example" in text
+
+
+@pytest.mark.parametrize(
+    "rule", ["re:(/?[a-z0-9]+)+!", "GET re:/x", "re:a{99999999999}", "re:" + "(" * 900 + ")" * 900]
+)
+@pytest.mark.parametrize("field", ["allow", "deny", "read_only_allow"])
+def test_regex_rules_are_not_imported(store, field, rule):
+    with pytest.raises(StoreError, match="by hand"):
+        store.parse_import(f'url = "https://x"\n[policy]\n{field} = ["{rule}"]')
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        'url = "https://x"\nschema = ' + "9" * 5000,
+        'url = "https://x"\n[policy]\ndeny = ["re:a{99999999999}"]',
+        'url = "https://x"\n[policy]\ndeny = ["re:' + "(" * 900 + ")" * 900 + '"]',
+        "url = " + "[" * 5000 + "]" * 5000,
+    ],
+)
+def test_one_damaged_profile_never_stops_the_others(store, content):
+    good = make(store)
+    store.home.profile_file("bad").write_text(content)
+    loaded, broken = store.load_all()
+    assert list(loaded) == [good]
+    assert [b.slug for b in broken] == ["bad"]
+    assert store.resolve(good) == good
+    with pytest.raises(StoreError):
+        store.load("bad")
+    with pytest.raises(StoreError):
+        store.parse_import(content)
+
+
+@pytest.mark.parametrize("content", ['{"x":' + "9" * 5000 + "}", "[" * 100000, "[]"])
+def test_hostile_secrets_files_are_store_errors(store, content):
+    store.home.secrets_file("x").write_text(content)
+    with pytest.raises(StoreError):
+        store.secrets("x")
+
+
+@pytest.mark.parametrize(
+    "name", ["Authorization", "X-API-Key", "X-Token", "Client-Secret", "Cookie"]
+)
+def test_typed_in_credentials_are_not_shared(store, name):
+    slug = make(store, headers={"set": {name: "abc123"}})
+    for share in (store.export_text, store.share_link):
+        with pytest.raises(StoreError, match="move it to a secret") as caught:
+            share(slug)
+        assert "abc123" not in str(caught.value)
 
 
 def test_import_warnings():

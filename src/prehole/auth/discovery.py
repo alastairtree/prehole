@@ -61,6 +61,22 @@ def clean(text: object, limit: int = 300) -> str:
     return " ".join(line.split())[:limit]
 
 
+async def read_bounded(response: aiohttp.ClientResponse) -> bytes | None:
+    """The body of a provider's answer, or None when it is too big to be one."""
+    body = bytearray()
+    async for chunk in response.content.iter_chunked(65536):
+        body += chunk
+        if len(body) > _MAX_DOCUMENT:
+            return None
+    return bytes(body)
+
+
+def _printable(url: str) -> str:
+    if not url.isprintable():
+        raise AuthError(f"refusing an endpoint with control characters in it: {clean(url)}")
+    return url
+
+
 async def _get_json(session: aiohttp.ClientSession, url: str) -> tuple[int, dict[str, Any] | None]:
     async with session.get(
         url,
@@ -71,14 +87,12 @@ async def _get_json(session: aiohttp.ClientSession, url: str) -> tuple[int, dict
     ) as response:
         if response.status != 200:
             return response.status, None
-        body = bytearray()
-        async for chunk in response.content.iter_chunked(65536):
-            body += chunk
-            if len(body) > _MAX_DOCUMENT:
-                return response.status, None
+        body = await read_bounded(response)
+    if body is None:
+        return 200, None
     try:
         document = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         return 200, None
     return 200, document if isinstance(document, dict) else None
 
@@ -105,6 +119,13 @@ def _secure(url: str, issuer: str) -> bool:
 
 
 async def _fetch_metadata(session: aiohttp.ClientSession, issuer: str) -> Endpoints:
+    try:
+        return await _read_metadata(session, issuer)
+    except (ValueError, TypeError, RecursionError) as error:  # whatever a hostile document does
+        raise AuthError(f"{clean(issuer)} sent a discovery document that cannot be read") from error
+
+
+async def _read_metadata(session: aiohttp.ClientSession, issuer: str) -> Endpoints:
     problem = "it has no discovery document"
     for url in _metadata_urls(issuer):
         try:
@@ -152,7 +173,7 @@ async def _fetch_metadata(session: aiohttp.ClientSession, issuer: str) -> Endpoi
             result.device_authorization_url,
             result.revocation_url,
         ):
-            if endpoint and not _secure(endpoint, issuer):
+            if endpoint and not _secure(_printable(endpoint), issuer):
                 raise AuthError(
                     f"{clean(issuer)} advertises an endpoint that is not https: {clean(endpoint)}"
                 )
@@ -181,6 +202,8 @@ async def endpoints(oauth: OAuth, backend: Backend) -> Endpoints:
         raise AuthError("the provider has no token endpoint: set oauth.token_url")
     if oauth.flow == "browser" and not found.authorize_url:
         raise AuthError("the provider has no authorization endpoint: set oauth.authorize_url")
+    _printable(found.authorize_url)
+    _printable(found.token_url)
     return found
 
 
@@ -307,7 +330,11 @@ async def _resource_issuer(session: aiohttp.ClientSession, challenges: list[str]
             continue
         servers = (document or {}).get("authorization_servers")
         first = servers[0] if isinstance(servers, list) and servers else None
-        if isinstance(first, str) and urlsplit(first).scheme in ("http", "https"):
+        if (
+            isinstance(first, str)
+            and first.isprintable()
+            and urlsplit(first).scheme in ("http", "https")
+        ):
             return first
     return ""
 

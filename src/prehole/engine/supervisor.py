@@ -183,9 +183,11 @@ class Supervisor:
 
     async def _replace(self, slug: str, loaded: _Loaded, *, start: bool) -> None:
         old = self.proxies[slug]
+        if not loaded.profile.enabled and old.profile.enabled:
+            old.revoke_websockets()
         await old.stop()
         new = self._create(slug, loaded)
-        new.stats, new.history = old.stats, old.history
+        new.stats, new.history, new.retention = old.stats, old.history, old.retention
         if start:
             await new.start()
         else:
@@ -215,6 +217,7 @@ class Supervisor:
                 if enabled:
                     await proxy.start()
                 else:
+                    proxy.revoke_websockets()
                     await proxy.stop()
 
     async def restart(self, slug: str) -> None:

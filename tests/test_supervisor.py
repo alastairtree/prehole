@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from aiohttp import web
 
 from prehole.auth.base import NoAuth
 from prehole.engine import supervisor as module
@@ -184,6 +185,27 @@ async def test_authenticators(make, store, backend):
         assert messages == ["signed in", "signed in"]
     finally:
         await supervisor.close()
+
+
+async def test_disabling_closes_open_websockets_with_1008(make, store, backend, client):
+    async def echo(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for message in ws:
+            await ws.send_str(message.data)
+        return ws
+
+    backend.routes["/ws"] = echo
+    create(store, backend, "a", local_auth={"mode": "none"})
+    supervisor = await make()
+    ws = await client.ws_connect(supervisor.proxies["a"].url + "/ws")
+    await ws.send_str("hi")
+    await ws.receive()
+    async with asyncio.timeout(8):
+        closed = asyncio.create_task(ws.receive())
+        await supervisor.disable("a")
+        message = await closed
+    assert message.data == 1008
 
 
 def test_default_authenticator(store, backend):

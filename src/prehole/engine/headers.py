@@ -12,6 +12,7 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from ..profile import Profile
 from ..secrets import Secrets
 from .events import HeaderList
+from .wire import clean
 
 MASK = "••••"
 HOP_BY_HOP = frozenset(
@@ -140,7 +141,7 @@ def capture(
             value = mask_target(value, secrets)
         else:
             value = mask_text(value, secrets)
-        result.append((name, value))
+        result.append((clean(name), clean(value)))
     return result
 
 

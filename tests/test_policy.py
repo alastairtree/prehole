@@ -233,3 +233,18 @@ def test_a_rule_for_get_covers_head():
     engine = PolicyEngine(Policy(allow=["GET /open"]))
     assert engine.decide("HEAD", "/open", {}).allowed
     assert not Rule.parse("HEAD /x").matches("GET", "/x")
+
+
+@pytest.mark.parametrize(
+    "name", ["X_HTTP_Method_Override", "x_method-override", "X-Original-URL", "X_Rewrite_Url"]
+)
+def test_headers_that_reroute_are_refused_in_any_spelling(name):
+    for policy in ({"read_only": True}, {"deny": ["/z"]}):
+        assert not decide("GET", "/a", {name: "DELETE"}, **policy).allowed
+    assert decide("GET", "/a", {name: "DELETE"}).allowed
+
+
+def test_a_get_deny_covers_websockets_but_a_get_allow_does_not():
+    assert not decide("WS", "/a", deny=["GET /a"]).allowed
+    assert not decide("WS", "/a", allow=["GET /a"]).allowed
+    assert decide("WS", "/a", allow=["WS /a"]).allowed

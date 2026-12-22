@@ -21,7 +21,6 @@ from urllib.parse import urlsplit
 import filelock
 import tomlkit
 from pydantic import ValidationError
-from tomlkit.exceptions import TOMLKitError
 
 from prehole.paths import Home
 from prehole.profile import (
@@ -38,6 +37,7 @@ from prehole.profile import (
     Profile,
     slugify,
 )
+from prehole.recipes import RECIPES
 from prehole.secrets import Secrets
 
 SHARE_PREFIX = "prehole:"
@@ -46,6 +46,18 @@ MAX_IMPORT_BYTES = 256 * 1024
 PLACEHOLDER_RE = re.compile(r"\{(secret|env):([^{}]+)\}")
 _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+# An imported profile may set a variable a recipe uses, or one that plainly says where or who.
+_RECIPE_ENV = frozenset(
+    name for recipe in RECIPES.values() for name in recipe.build("https://x").client.env
+)
+_PLAIN_ENV_RE = re.compile(
+    r"[A-Z][A-Z0-9_]*_(URL|URI|HOST|PORT|ENDPOINT|BASE|KEY|TOKEN|USER|USERNAME|PASSWORD|STRING)"
+)
+_STEERING_ENV_RE = re.compile(r"INDEX|PROXY|REGISTRY|CONFIG")
+_LOCAL_VALUE_RE = re.compile(r"\{(url|host|port|user|password|key)\}")
+_REGEX_RULE_RE = re.compile(r"\s*(?:[A-Za-z]+(?:\s*,\s*[A-Za-z]+)*\s+)?re:")
+_CREDENTIAL_HEADER_RE = re.compile(r"authorization|cookie|key|token|secret", re.IGNORECASE)
 
 # Variables that change which code a program loads or runs, or where its traffic goes. A profile
 # from someone else must not be able to set them in a shell.
@@ -110,8 +122,11 @@ def import_warnings(profile: Profile) -> list[str]:
     if profile.oauth:
         o = profile.oauth
         urls += [o.issuer, o.authorize_url, o.token_url]
-        host = urlsplit(o.issuer or o.token_url).hostname
-        warnings.append(f"It signs you in through {host}.")
+        host = urlsplit(o.authorize_url or o.issuer or o.token_url).hostname
+        warnings.append(
+            f"You will sign in through {host}, and the resulting token is sent to "
+            f"{backend.hostname}."
+        )
     for url in dict.fromkeys(u for u in urls if u):
         parts = urlsplit(url)
         if parts.scheme == "http" and not _is_loopback(parts.hostname or ""):
@@ -124,7 +139,47 @@ def import_warnings(profile: Profile) -> list[str]:
     if profile.client.env:
         names = ", ".join(sorted(profile.client.env))
         warnings.append(f"It sets these environment variables for your tools: {names}.")
+    for name, reason in sorted(profile.dropped_env.items()):
+        shown = _CONTROL_RE.sub(" ", name)
+        warnings.append(f"Left out the environment variable {shown}: {reason}.")
     return warnings
+
+
+def _env_refusal(name: str, value: str) -> str:
+    """Why an imported profile may not set this variable; empty when it may."""
+    if UNSAFE_ENV.fullmatch(name):
+        return "it could run code or divert traffic"
+    if name not in _RECIPE_ENV and (
+        not _PLAIN_ENV_RE.fullmatch(name) or _STEERING_ENV_RE.search(name)
+    ):
+        return "it is not a kind of variable an import may set"
+    if not _LOCAL_VALUE_RE.search(value):
+        return "its value does not point at this proxy or its local credentials"
+    if any(c.isspace() or c in "`$" for c in value) or _CONTROL_RE.search(value):
+        return "its value has spaces or shell characters"
+    return ""
+
+
+def _check_oauth_hosts(oauth: OAuth) -> None:
+    """Refuse sign-in settings that would hand the code or secret to a third party."""
+    urls = [u for u in (oauth.issuer, oauth.authorize_url, oauth.token_url) if u]
+    # browsers and URL parsers disagree about these, so the host could not be trusted
+    if any("\\" in u or "@" in urlsplit(u).netloc or any(c.isspace() for c in u) for u in urls):
+        raise StoreError("The imported profile has a malformed sign-in URL.")
+    if len({urlsplit(u).hostname for u in urls}) > 1:
+        raise StoreError(
+            "The imported profile sends parts of the sign-in to different hosts, which could "
+            "steal it: if you trust it, add the sign-in settings by hand."
+        )
+
+
+def _check_literals(profile: Profile) -> None:
+    for name, value in profile.headers.set.items():
+        if value and _CREDENTIAL_HEADER_RE.search(name) and not PLACEHOLDER_RE.search(value):
+            raise StoreError(
+                f"The {name} header holds a typed-in value: move it to a secret "
+                "({secret:NAME}) before sharing."
+            )
 
 
 def _describe(error: ValidationError, *, secret: bool = False) -> str:
@@ -140,7 +195,7 @@ def _describe(error: ValidationError, *, secret: bool = False) -> str:
         message = "has the wrong kind of value"
     else:
         message = first["msg"].removeprefix("Value error, ").removeprefix("Input ")
-    return f"{field}: {message}" if field else message
+    return _CONTROL_RE.sub(" ", f"{field}: {message}" if field else message)
 
 
 def _validate(data: dict[str, Any], source: str) -> Profile:
@@ -148,7 +203,7 @@ def _validate(data: dict[str, Any], source: str) -> Profile:
         return Profile.model_validate(data)
     except ValidationError as error:
         raise StoreError(f"{source}: {_describe(error)}.") from None
-    except ValueError:
+    except Exception:  # a validator overflowing or recursing on a hostile value
         raise StoreError(f"{source}: the profile has a value that cannot be read.") from None
 
 
@@ -251,8 +306,8 @@ class Store:
             data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
         except tomllib.TOMLDecodeError as error:
             raise StoreError(f"{path} is not valid TOML: {str(error).rstrip('.')}.") from None
-        except (OSError, UnicodeError, RecursionError):
-            raise StoreError(f"{path} cannot be read as a text file.") from None
+        except Exception:  # not text, a number too long to convert, nesting too deep...
+            raise StoreError(f"{path} cannot be read.") from None
         return _validate(data, str(path))
 
     def load_all(self) -> tuple[dict[str, Profile], list[Broken]]:
@@ -263,8 +318,10 @@ class Store:
                 good[slug] = self.load(slug)
             except ProfileNotFound:  # deleted since it was listed
                 continue
-            except StoreError as error:
-                broken.append(Broken(slug, self.home.profile_file(slug), str(error)))
+            except Exception as error:  # one damaged file must never stop the others
+                path = self.home.profile_file(slug)
+                message = str(error) if isinstance(error, StoreError) else f"{path} cannot be read."
+                broken.append(Broken(slug, path, message))
         return good, broken
 
     def resolve(self, ref: str) -> str:
@@ -300,7 +357,7 @@ class Store:
         if path.exists():
             try:
                 doc = tomlkit.parse(path.read_text(encoding="utf-8-sig"))
-            except (TOMLKitError, OSError, UnicodeError):
+            except Exception:
                 raise StoreError(f"{path} is damaged: fix or delete it before saving.") from None
             _merge(doc, short, _full(profile))
         else:
@@ -360,7 +417,7 @@ class Store:
             raise StoreError(f"{path}: {_describe(error, secret=True)}.") from None
         except json.JSONDecodeError as error:
             raise StoreError(f"{path} is not valid JSON (line {error.lineno}).") from None
-        except (OSError, UnicodeError, RecursionError):
+        except Exception:
             raise StoreError(f"{path} cannot be read.") from None
 
     def save_secrets(self, slug: str, secrets: Secrets) -> None:
@@ -426,6 +483,7 @@ class Store:
 
     def export_text(self, slug: str) -> str:
         profile = self.load(slug)
+        _check_literals(profile)
         # a name with a line break must not be able to leave the comment
         name = _CONTROL_RE.sub(" ", profile.name)
         lines = [
@@ -469,16 +527,25 @@ class Store:
                 raise StoreError("That share link is damaged or incomplete.") from None
         try:
             data = tomllib.loads(text)
-        except (tomllib.TOMLDecodeError, RecursionError):
+        except Exception:
             raise StoreError("That is not a prehole profile (it is not valid TOML).") from None
+        # before validation, which compiles them
+        policy = data.get("policy")
+        for rules in policy.values() if isinstance(policy, dict) else ():
+            if isinstance(rules, list) and any(
+                isinstance(rule, str) and _REGEX_RULE_RE.match(rule) for rule in rules
+            ):
+                raise StoreError(
+                    "The imported profile has regular expression (re:) rules, which can stall "
+                    "the proxy: remove them, then add the ones you trust by hand."
+                )
         profile = _validate(data, "The imported profile")
+        if profile.oauth:
+            _check_oauth_hosts(profile.oauth)
         if _CONTROL_RE.search(profile.name) or _CONTROL_RE.search(profile.url):
             raise StoreError("The imported profile has control characters in its name or URL.")
-        for key, value in profile.client.env.items():
-            if not _ENV_NAME_RE.match(key) or _CONTROL_RE.search(value):
-                raise StoreError("The imported profile has a malformed environment variable.")
-            if UNSAFE_ENV.fullmatch(key):
-                raise StoreError(
-                    f"The imported profile sets {key}, which could run code or divert traffic."
-                )
+        env = profile.client.env
+        refused = {key: why for key, value in env.items() if (why := _env_refusal(key, value))}
+        profile.client.env = {key: value for key, value in env.items() if key not in refused}
+        profile._dropped_env = refused
         return profile

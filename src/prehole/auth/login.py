@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import errno
 import hashlib
 import hmac
 import logging
 import secrets
 import socket
+import threading
 import time
 import webbrowser
 from collections.abc import Callable
@@ -31,7 +33,7 @@ from prehole.profile import Backend, OAuth
 from prehole.secrets import Secrets, Token
 from prehole.store import Store
 
-_OPEN_TIMEOUT = 5.0
+_OPEN_TIMEOUT = 1.0
 
 # aiohttp logs requests it cannot parse, and a callback's address holds the code
 _quiet = logging.getLogger("prehole.auth.callback")
@@ -104,7 +106,6 @@ class LoginFlow:
         self._runner: web.AppRunner | None = None
         self._result: asyncio.Future[Token] | None = None
         self._exchange: asyncio.Task[Token] | None = None
-        self._opener: asyncio.Task[bool] | None = None
         self._hosts: set[str] = set()
 
     async def __aenter__(self) -> Self:
@@ -126,8 +127,14 @@ class LoginFlow:
         self._oauth, self._backend = profile.oauth, profile.backend
         self._client_secret = self.store.secrets(self.slug).client_secret
         self._found = await endpoints(self._oauth, self._backend)
-        port = await self._listen()
+        try:
+            return await self._serve()
+        except BaseException:  # cancelled, too: never leave the port open
+            await self.close()
+            raise
 
+    async def _serve(self) -> str:
+        port = await self._listen()
         oauth = self._oauth
         self.redirect_uri = f"http://{oauth.redirect_host}:{port}{oauth.redirect_path}"
         self._hosts = {f"{h}:{port}" for h in ("127.0.0.1", "localhost", "[::1]")}
@@ -152,17 +159,30 @@ class LoginFlow:
         self._result = asyncio.get_running_loop().create_future()
         self._result.add_done_callback(lambda f: f.cancelled() or f.exception())
 
-        # a console browser does not return until it is closed, so do not wait for it for long
-        self._opener = asyncio.create_task(asyncio.to_thread(self._open))
-        done, _ = await asyncio.wait([self._opener], timeout=_OPEN_TIMEOUT)
-        self.browser_opened = bool(done) and self._opener.result()
+        await self._launch()
         return self.authorize_url
 
-    def _open(self) -> bool:
-        try:
-            return bool(self._open_browser(self.authorize_url))
-        except Exception:
-            return False
+    async def _launch(self) -> None:
+        """Open the browser from a thread that nothing waits for, at exit either."""
+        loop = asyncio.get_running_loop()
+        opened: asyncio.Future[bool] = loop.create_future()
+
+        def answer(result: bool) -> None:
+            if not opened.done():
+                opened.set_result(result)
+
+        def run(url: str) -> None:
+            try:
+                result = bool(self._open_browser(url))
+            except Exception:
+                result = False
+            with contextlib.suppress(RuntimeError):  # the loop has gone
+                loop.call_soon_threadsafe(answer, result)
+
+        threading.Thread(target=run, args=(self.authorize_url,), daemon=True).start()
+        # a console browser does not return until it is closed
+        done, _ = await asyncio.wait([opened], timeout=_OPEN_TIMEOUT)
+        self.browser_opened = bool(done) and opened.result()
 
     async def _listen(self) -> int:
         sockets = _bind(self._oauth)
@@ -282,9 +302,8 @@ class LoginFlow:
         if self._runner:
             await self._runner.cleanup()
             self._runner = None
-        for task in (self._exchange, self._opener):
-            if task and not task.done():
-                task.cancel()
+        if self._exchange and not self._exchange.done():
+            self._exchange.cancel()
         if self._exchange and self._exchange.done() and not self._exchange.cancelled():
             self._exchange.exception()
         if self._result and not self._result.done():
@@ -326,12 +345,20 @@ async def login(
                 on_url(flow.authorize_url)
             token = await flow.wait(timeout)
 
+    await save_login(slug, store, token)
+    return token
+
+
+async def save_login(slug: str, store: Store, token: Token) -> None:
+    """Keep the token of a new sign-in, unless the profile has been deleted meanwhile."""
+
     def keep(current: Secrets) -> None:
         current.token = token
 
     async with secrets_locked(store, slug):
+        if not store.home.profile_file(slug).is_file():
+            raise AuthError(f"{slug} was deleted while signing in")
         store.update_secrets(slug, keep)
-    return token
 
 
-__all__ = ["AuthError", "LoginFlow", "login"]
+__all__ = ["AuthError", "LoginFlow", "login", "save_login"]

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import math
 import time
 import weakref
 from collections.abc import AsyncGenerator, Callable
@@ -17,7 +18,7 @@ import filelock
 
 from prehole import net
 from prehole.auth.base import AuthState, AuthStatus, SignInRequired
-from prehole.auth.discovery import AuthError, Endpoints, clean, endpoints
+from prehole.auth.discovery import AuthError, Endpoints, clean, endpoints, read_bounded
 from prehole.profile import Backend, OAuth
 from prehole.secrets import Secrets, Token
 from prehole.store import Store
@@ -25,6 +26,7 @@ from prehole.store import Store
 _REQUEST_TIMEOUT = 30.0
 _LOCK_TIMEOUT = 60.0
 _CLOSE_TIMEOUT = 10.0
+_MAX_LIFETIME = 10 * 365 * 86400.0
 _TEMPORARY_CODES = frozenset({"temporarily_unavailable", "server_error", "slow_down"})
 
 
@@ -51,18 +53,28 @@ def claims(token: str) -> dict[str, Any]:
     try:
         payload = base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4))
         document = json.loads(payload)
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
     return document if isinstance(document, dict) else {}
 
 
-def _number(value: object) -> float | None:
-    if not isinstance(value, (int, float, str)):
+def _lifetime(value: object) -> float | None:
+    """Seconds, if the value is a sensible number of them; anything else is unknown."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
     try:
-        return float(value)
-    except ValueError:
+        seconds = float(value)
+    except (ValueError, OverflowError):
         return None
+    return seconds if math.isfinite(seconds) and 0 < seconds <= _MAX_LIFETIME else None
+
+
+def _expiry(token: str, now: float) -> float | None:
+    """The `exp` claim of a JWT, when it is a believable time."""
+    value = claims(token).get("exp")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if 0 < value <= now + _MAX_LIFETIME else None
 
 
 def token_from_response(
@@ -81,15 +93,25 @@ def token_from_response(
     if oauth.send == "id_token" and not id_token:
         raise AuthError('the provider sent no id_token: add "openid" to oauth.scopes')
 
-    lifetime = _number(data.get("expires_in"))
-    expires_at = None if lifetime is None else now + lifetime
-    if oauth.send == "id_token":
-        expires_at = _number(claims(id_token).get("exp")) or expires_at
-    elif expires_at is None:
-        expires_at = _number(claims(access).get("exp"))
-
     refresh = text("refresh_token")
-    refresh_lifetime = _number(data.get("refresh_expires_in", data.get("refresh_token_expires_in")))
+    if not all(value.isprintable() for value in (access, refresh, id_token)):
+        raise ProviderUnavailable("the provider sent a token with unprintable characters")
+
+    lifetime = _lifetime(data.get("expires_in"))
+    expires_at = None if lifetime is None else now + lifetime
+    # An `exp` already past on a token just issued means the clocks disagree: ignore it.
+    # (An id_token kept from before is another matter: it really is that old.)
+    if oauth.send == "id_token":
+        exp = _expiry(id_token, now)
+        if exp and (exp > now or not text("id_token")):
+            expires_at = exp
+    elif expires_at is None:
+        exp = _expiry(access, now)
+        expires_at = exp if exp and exp > now else None
+
+    refresh_lifetime = _lifetime(
+        data.get("refresh_expires_in", data.get("refresh_token_expires_in"))
+    )
     refresh_expires_at = now + refresh_lifetime if refresh_lifetime else None
     if not refresh and previous:
         refresh = previous.refresh_token
@@ -147,14 +169,16 @@ async def request_token(
             ) as response,
         ):
             status = response.status
-            body = await response.read()
+            body = await read_bounded(response)
     except (aiohttp.ClientError, TimeoutError, OSError) as error:
         raise ProviderUnavailable(
             f"cannot reach the sign-in provider ({type(error).__name__})"
         ) from None
+    if body is None:
+        raise ProviderUnavailable("the sign-in provider's answer was far too big")
     try:
         data = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     if not isinstance(data, dict):
         data = {}
@@ -246,9 +270,9 @@ def _same(a: Token | None, b: Token | None) -> bool:
 class OAuthAuthenticator:
     """Signs requests with a token from the store, and keeps it fresh."""
 
-    #: seconds between forced refreshes after 401s, and between proactive attempts
+    #: seconds between forced refreshes after 401s, and between proactive ones
     forced_interval = 10.0
-    min_interval = 1.0
+    min_interval = 5.0
     max_backoff = 60.0
 
     def __init__(
@@ -258,11 +282,13 @@ class OAuthAuthenticator:
         on_change: Callable[[str], None] = lambda message: None,
         *,
         clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.slug = slug
         self.store = store
         self._on_change = on_change
-        self._clock = clock
+        self._clock = clock  # what token times are compared with
+        self._monotonic = monotonic  # for intervals, which a clock correction must not stretch
         self._token: Token | None = None
         self._client_secret = ""
         self._loaded = False
@@ -276,6 +302,14 @@ class OAuthAuthenticator:
         self._rejected = ""  # an access token the backend would not take
         self._failures = 0
         self._forced_at = float("-inf")
+        self._not_before = float("-inf")  # the next proactive refresh
+        self._retry_at = float("-inf")  # after trouble
+        self._told = False  # that a sign-in is needed
+        # a token the provider gave us that could not be written yet, and what it replaced
+        self._unsaved: Token | None = None
+        self._replaced: Token | None = None
+        self._save_failures = 0
+        self._save_at = 0.0
 
     # configuration and state
 
@@ -289,11 +323,17 @@ class OAuthAuthenticator:
         return self._settings
 
     def _load(self) -> None:
-        if self._loaded:
+        if self._loaded or not self._exists():  # reading would create a deleted secrets file
             return
         secrets = self.store.secrets(self.slug)
         self._token, self._client_secret = secrets.token, secrets.client_secret
         self._loaded = True
+
+    def _exists(self) -> bool:
+        return self.store.home.profile_file(self.slug).is_file()
+
+    def _backoff(self, failures: int) -> float:
+        return min(self.max_backoff, 2.0 ** min(failures - 1, 16))
 
     def _notify(self, message: str) -> None:
         with contextlib.suppress(Exception):
@@ -338,9 +378,15 @@ class OAuthAuthenticator:
             # let it save a rotated refresh token before we go
             await asyncio.wait([self._inflight], timeout=_CLOSE_TIMEOUT)
             self._inflight.cancel()
+        if self._unsaved:
+            with contextlib.suppress(Exception):
+                await self._save_pending()
 
     async def headers(self) -> dict[str, str]:
         self._load()
+        if self._unsaved and not self._task and self._monotonic() >= self._save_at:
+            with contextlib.suppress(Exception):
+                await self._save_pending()
         token = self._token
         if token is not None and self._usable(token, self._leeway(token)):
             return self._headers_for(token)
@@ -365,13 +411,15 @@ class OAuthAuthenticator:
             if used != self._headers_for(token):
                 return True
             running = self._inflight is not None and not self._inflight.done()
-            if not running and self._clock() - self._forced_at < self.forced_interval:
+            if not running and self._monotonic() - self._forced_at < self.forced_interval:
                 return False
             client = self._config()[0].flow == "client_credentials"
-            disk = self.store.secrets(self.slug).token
-            if _same(disk, token) and not client and not token.refreshable(self._clock()):
+            if not self._exists():
                 return False
-            self._forced_at = self._clock()
+            disk = self._disk_token(self.store.secrets(self.slug).token)
+            if _same(disk, token) and not client and not token.refresh_token:
+                return False
+            self._forced_at = self._monotonic()
             self._rejected = token.access_token
             await self._refresh(token, force=True)
         except SignInRequired:
@@ -432,13 +480,20 @@ class OAuthAuthenticator:
 
     def reload(self, secrets: Secrets) -> None:
         """The secrets file changed: take up a new sign-in, a new token or a sign-out."""
+        if self._loaded and secrets.client_secret != self._client_secret:
+            # what was refused with the old secret is worth asking again, now
+            self._refused = None
+            self._problem = ""
+            self._failures = 0
+            self._retry_at = self._not_before = float("-inf")
         self._client_secret = secrets.client_secret
-        changed = not self._loaded or not _same(self._token, secrets.token)
+        token = self._disk_token(secrets.token)
+        changed = not self._loaded or not _same(self._token, token)
         self._loaded = True
         if changed:
             had = self._token
-            self._adopt(secrets.token)
-            if secrets.token:
+            self._adopt(token)
+            if token:
                 self._notify("signed in" if had is None else "token updated")
             elif had:
                 self._notify("signed out")
@@ -454,6 +509,50 @@ class OAuthAuthenticator:
         self._refused = None
         self._rejected = ""
         self._failures = 0
+        self._retry_at = float("-inf")
+        self._told = False
+        self._unsaved = self._replaced = None
+        self._save_failures = 0
+
+    # saving
+
+    def _disk_token(self, disk: Token | None) -> Token | None:
+        """What the file's token stands for: never one older than a token not yet written."""
+        ours = self._unsaved
+        if ours is None or disk is None:
+            return disk
+        older = disk.signed_in_at == ours.signed_in_at and disk.obtained_at < ours.obtained_at
+        return ours if older or _same(disk, self._replaced) else disk
+
+    def _write_unsaved(self) -> None:
+        """Try to write the token held in memory. The file lock must be held."""
+        try:
+            _save(self.store, self.slug, self._unsaved)
+        except Exception as error:
+            self._save_failures += 1
+            self._save_at = self._monotonic() + self._backoff(self._save_failures)
+            if self._save_failures == 1:
+                self._notify(
+                    f"the new token could not be saved ({type(error).__name__}), will keep trying"
+                )
+        else:
+            if self._save_failures:
+                self._notify("token saved")
+            self._unsaved = self._replaced = None
+            self._save_failures = 0
+
+    async def _save_pending(self) -> None:
+        async with secrets_locked(self.store, self.slug):
+            if self._unsaved is None:
+                return
+            if not self._exists():
+                self._adopt(None)
+                return
+            newest = self._disk_token(self.store.secrets(self.slug).token)
+            if newest is self._unsaved:
+                self._write_unsaved()
+            else:
+                self._adopt(newest)
 
     # refreshing
 
@@ -474,6 +573,7 @@ class OAuthAuthenticator:
         except ProviderUnavailable as error:
             self._problem = str(error)
             self._failures += 1
+            self._retry_at = self._monotonic() + self._backoff(self._failures)
             raise
         finally:
             self.wake()
@@ -483,9 +583,13 @@ class OAuthAuthenticator:
         client = oauth.flow == "client_credentials"
         # a second go only if another process replaced the refresh token under us
         for attempt in range(2):
+            if not self._exists():
+                self._adopt(None)
+                raise SignInRequired(f"{self.slug} has been deleted")
             secrets = self.store.secrets(self.slug)
             self._client_secret = secrets.client_secret
-            disk, now = secrets.token, self._clock()
+            on_disk, now = secrets.token, self._clock()
+            disk = self._disk_token(on_disk)
             if disk is None and not client:
                 if self._token is not None:
                     self._adopt(None)
@@ -498,35 +602,41 @@ class OAuthAuthenticator:
                     return
             if not client:
                 assert disk is not None  # noqa: S101
-                key = (disk.refresh_token, secrets.client_secret)
-                if key == self._refused:
+                if (disk.refresh_token, secrets.client_secret) == self._refused:
                     raise SignInRequired(self._sign_in_message())
-                if not disk.refreshable(now):
+                # Only a missing refresh token is final. That one has expired is what our
+                # clock says, which may be wrong: the provider decides.
+                if not disk.refresh_token:
                     self._problem = "the session cannot be refreshed"
                     if not force and not disk.expired(now):
                         return
-                    self._refused = key
-                    self._notify(f"sign-in needed: {self._problem}")
+                    if not self._told:
+                        self._told = True
+                        self._notify(f"sign-in needed: {self._problem}")
                     raise SignInRequired(self._sign_in_message())
             try:
                 token = await self._request(oauth, backend, secrets.client_secret, disk)
             except TokenRequestError as error:
-                latest = self.store.secrets(self.slug).token
-                if attempt == 0 and latest is not None and not _same(latest, disk):
+                latest = self.store.secrets(self.slug).token if self._exists() else None
+                if attempt == 0 and latest is not None and not _same(latest, on_disk):
                     continue
                 self._refuse(error, disk, secrets.client_secret)
                 raise SignInRequired(self._sign_in_message()) from None
-            # another writer in this process may have signed in while we were asking
+            # it may have been deleted, or signed in again, while we were asking
+            if not self._exists():
+                self._adopt(None)
+                raise SignInRequired(f"{self.slug} has been deleted")
             latest = self.store.secrets(self.slug).token
-            if not _same(latest, disk):
+            if not _same(latest, on_disk):
                 self._adopt(latest)
                 return
-            _save(self.store, self.slug, token)
+            # memory first: the old refresh token is spent, whether or not the write works
             self._adopt(token)
+            self._unsaved, self._replaced = token, on_disk
+            self._write_unsaved()
             if token.expired(self._clock()):
-                self._problem = "the provider returned an expired token"
-                self._refused = (token.refresh_token, secrets.client_secret)
-                self._rejected = token.access_token
+                self._problem = "the provider did not renew the token"
+                self._retry_at = self._monotonic() + self.max_backoff
                 raise SignInRequired(self._sign_in_message())
             self._notify("token refreshed" if disk else "token obtained")
             return
@@ -534,10 +644,12 @@ class OAuthAuthenticator:
     def _refuse(self, error: TokenRequestError, disk: Token | None, client_secret: str) -> None:
         self._problem = str(error)
         self._refused = (disk.refresh_token if disk else "", client_secret)
-        if disk and error.code == "invalid_grant" and disk.refresh_token:
+        if disk and error.code == "invalid_grant" and disk.refresh_token and self._exists():
             # it is dead for good: say so to every process that reads the file
             disk = disk.model_copy(update={"refresh_token": ""})
-            _save(self.store, self.slug, disk)
+            self._unsaved = self._replaced = None
+            with contextlib.suppress(Exception):
+                _save(self.store, self.slug, disk)
             self._token = disk
             self._refused = ("", client_secret)
         self._notify(f"sign-in needed: {error}")
@@ -573,7 +685,7 @@ class OAuthAuthenticator:
         if oauth.flow == "client_credentials":
             if token is None:
                 return None if self._refused else 0.0
-        elif token is None or not token.refreshable(self._clock()) or self._refused:
+        elif token is None or not token.refresh_token or self._refused:
             return None
         times = []
         for expires_at in (token.expires_at, token.refresh_expires_at):
@@ -583,7 +695,6 @@ class OAuthAuthenticator:
         return min(times) if times else None
 
     async def _keep_fresh(self) -> None:
-        not_before = float("-inf")
         while True:
             self._wake.clear()
             try:
@@ -591,30 +702,35 @@ class OAuthAuthenticator:
                 due = self._due()
             except Exception:
                 due = None
-            delay = None
+            now = self._monotonic()
+            waits = []
             if due is not None:
-                backoff = (
-                    min(self.max_backoff, 2.0 ** (self._failures - 1)) if self._failures else 0
+                # deadlines are absolute, so that sleeping in slices cannot push them back
+                waits.append(
+                    max(due - self._clock(), self._retry_at - now, self._not_before - now, 0.0)
                 )
-                delay = max(due - self._clock(), not_before - self._clock(), backoff, 0.0)
+            if self._unsaved is not None:
+                waits.append(max(self._save_at - now, 0.0))
+            delay = min(waits, default=None)
             if delay is None or delay > 0:
                 # never sleep long: the wall clock jumps when a laptop wakes up
-                slice_ = None if delay is None else min(delay, 30.0)
-                try:
-                    async with asyncio.timeout(slice_):
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(None if delay is None else min(delay, 30.0)):
                         await self._wake.wait()
-                    continue
-                except TimeoutError:
-                    if delay != slice_:
-                        continue
-            not_before = self._clock() + self.min_interval
+                continue
             try:
+                if self._unsaved is not None and self._save_at <= now:
+                    await self._save_pending()
+                    continue
+                self._not_before = now + self.min_interval
                 await self._refresh(self._token)
             except Exception as error:
                 # recorded by the refresh itself; only the unexpected needs a note
                 if not isinstance(error, (AuthError, SignInRequired)):
                     self._problem = type(error).__name__
                     self._failures += 1
+                    self._retry_at = self._monotonic() + self._backoff(self._failures)
+                    self._save_at = self._retry_at
 
 
 # -- signing out -------------------------------------------------------------------------------
@@ -654,6 +770,8 @@ async def logout(slug: str, store: Store) -> bool:
     profile = store.load(slug)
     revoked = False
     async with secrets_locked(store, slug):
+        if not store.home.profile_file(slug).is_file():
+            return False
         secrets = store.secrets(slug)
         if secrets.token is None:
             return False

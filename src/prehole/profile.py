@@ -11,7 +11,14 @@ import unicodedata
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
 SCHEMA_VERSION = 1
 
@@ -21,8 +28,11 @@ DEFAULT_LOGIN_PORT = 7734
 FIRST_PROXY_PORT = 7735
 
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
+HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+
+# file names Windows will not create, with or without an extension
+_RESERVED_RE = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?=\.|\Z)")
 
 Port = Annotated[int, Field(ge=0, le=65535)]
 
@@ -31,6 +41,7 @@ def slugify(name: str) -> str:
     """A file-name-safe id for a friendly name: "My API (dev)" -> "my-api-dev"."""
     text = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
     text = re.sub(r"[^a-z0-9.]+", "-", text).strip("-.")
+    text = _RESERVED_RE.sub(r"\1-api", text)
     return text[:64].rstrip("-.") or "backend"
 
 
@@ -152,13 +163,13 @@ class Backend(_Model):
     # requests, as the cookies could then be credentials the client should not see
     strip_cookies: bool | None = None
     mask_credentials: bool = True  # blank out prehole's credential if a response echoes it
-    connect_timeout: float = Field(default=30, gt=0)
+    connect_timeout: float = Field(default=30, gt=0, allow_inf_nan=False)
 
 
 class Logging(_Model):
     access: bool = True  # one line per request, combined log format
     bodies: bool = False  # full requests and responses, HAR
-    max_mb: float = Field(default=20, gt=0)  # per file
+    max_mb: float = Field(default=20, gt=0, le=1_000_000, allow_inf_nan=False)  # per file
     keep_days: int = Field(default=14, ge=1)
 
 
@@ -185,6 +196,14 @@ class Profile(_Model):
     client: Client = Field(default_factory=Client)
 
     model_config = ConfigDict(extra="forbid", validate_assignment=True, populate_by_name=True)
+
+    # client.env entries an import left out; never saved
+    _dropped_env: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    @property
+    def dropped_env(self) -> dict[str, str]:
+        """Variables left out when this profile was imported, each with the reason."""
+        return self._dropped_env
 
     @model_validator(mode="before")
     @classmethod

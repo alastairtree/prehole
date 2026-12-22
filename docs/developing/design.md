@@ -20,7 +20,7 @@ client ──> listener ──> host check ──> local auth ──> policy ─
 | `store.py` | Loads, saves, duplicates, exports and imports profiles and secrets |
 | `recipes.py` | Ready-made starting points for well-known APIs. The only product-specific code |
 | `engine/policy.py` | Path checks and allow/deny/read-only rules |
-| `engine/rewrite.py` | Streaming replacement of backend URLs in responses |
+| `engine/rewrite.py`, `engine/masker.py` | Streaming replacement of backend URLs and echoed credentials in responses |
 | `engine/server.py` | `ProxyServer`: one profile's listener and forwarding |
 | `engine/supervisor.py` | All proxies: start, stop, enable, disable, live reload of changed files |
 | `engine/stats.py` | Counters and rates for one proxy |
@@ -60,6 +60,9 @@ The supervisor polls the modification times of profiles and secrets once a secon
   `listen.external`.
 - On loopback the `Host` header must name `127.0.0.1`, `localhost` or `[::1]`, otherwise `421`.
   This stops DNS rebinding.
+- In `basic` mode, a request with `Sec-Fetch-Site: cross-site` or `same-site` gets `403`, as a
+  browser can resend stored credentials for another site's page. `Origin` alone is not looked at
+  there, and `header` mode needs no check.
 - With `local_auth.mode = "none"`, a request that a browser says comes from another site
   (`Origin` that is not this proxy, or `Sec-Fetch-Site: cross-site`/`same-site`) gets `403`. A web
   page must not be able to drive a proxy that asks for no credentials.
@@ -94,15 +97,23 @@ The supervisor polls the modification times of profiles and secrets once a secon
 - Read-only lets `GET`, `HEAD` and `OPTIONS` through, plus what `read_only_allow` matches. A
   websocket (method `WS`) can carry writes, so read-only refuses it unless listed.
 - `X-HTTP-Method-Override`, `X-Method-Override` and `X-HTTP-Method` are refused in read-only mode
-  or when any rule is set, unless they repeat the real method. `CONNECT` and `TRACE` are always
-  refused.
+  or when any rule is set, unless they repeat the real method. `X-Original-URL` and
+  `X-Rewrite-URL` are refused then too. `_` counts as `-` in these names. `CONNECT` and `TRACE`
+  are always refused.
+- A deny rule for `GET` also denies the websocket (`WS`) handshake; an allow rule for `GET` does
+  not let a websocket through.
+- When the policy or the local credentials change, open websockets that would now be refused are
+  closed with 1008; so are all of them when the profile is disabled.
 - A refusal is `403` with JSON: `{"error": "denied_by_prehole", "message": ..., "rule": ...}`.
 
 ### Forwarding
 
 - The backend is fixed by the profile. The request's authority or an absolute-form target can never
   change it. Redirects are passed back, never followed.
-- Bodies are streamed both ways, without a size limit or a read timeout.
+- Bodies are streamed both ways, without a size limit or a read timeout. A `Transfer-Encoding`
+  other than `chunked` is refused (`400` from a client, `502` from a backend).
+- Header bytes that are not UTF-8 pass unchanged. A control character in a backend's header is a
+  `502`.
 - Hop-by-hop headers (and those named by `Connection`) are dropped. `Host` is the backend's. No
   `X-Forwarded-*`, `Via` or default headers are added: the backend sees what the client would have
   sent. Repeated headers stay repeated.
@@ -126,10 +137,17 @@ The supervisor polls the modification times of profiles and secrets once a secon
   `/v10` when the base path is `/v1`, are other places and are left alone. It works on the stream,
   across chunk boundaries, without holding the whole body. The request's `Accept-Encoding` is
   reduced to encodings we can undo (gzip, deflate); the rewritten body goes out uncompressed.
+- A body that is rewritten, or is text that may be masked, loses `Accept-Ranges` and its digest
+  headers, and a strong `ETag` becomes weak (the `W/` is removed again from `If-Match`,
+  `If-None-Match` and `If-Range` on the way in). If a `GET` with `Range` is answered `206` with
+  such a body, the request is sent again without `Range`. Other `206` bodies pass.
 - `strip_cookies`: `Set-Cookie` is dropped when prehole signs the requests. When kept, its `Domain`
   is removed and, over http, `Secure` too, so the client can use it.
 - `mask_credentials`: an echo of a credential prehole added is replaced by `[masked by prehole]` in
-  response headers and text-like bodies.
+  the reason phrase, response headers, websocket messages from the backend and every body that can
+  be decoded, whatever its type, also when written with `\uXXXX`, `%XX`, `&#N;` or `\/` escapes.
+  A body in an encoding prehole cannot undo (`br`, `zstd`), which it did not ask for, passes
+  through untouched. A credential split over two ranges or two websocket messages is not found.
 
 ### Exchanges
 
@@ -137,7 +155,8 @@ Captured headers have credentials masked (`Authorization: Basic ••••`, c
 secret went into, common API key headers, and query parameters such as `access_token`, `api_key`,
 `token`, `key`, `signature`). The bus never carries a credential, so nothing downstream can leak
 one. Bodies are captured as sent, up to 64 KB for the UI, or up to `logging.max_mb / 4` when
-`logging.bodies` is on.
+`logging.bodies` is on. A compressed body is captured decoded. Once the logs have an exchange,
+its bodies in the history are cut to 64 KB, and a proxy's history holds at most 32 MB of them.
 
 ## Logs
 

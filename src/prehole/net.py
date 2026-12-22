@@ -32,6 +32,10 @@ def is_loopback(host: str) -> bool:
     return (mapped or address).is_loopback
 
 
+class UnsupportedProxyError(aiohttp.ClientConnectionError):
+    """The configured proxy cannot be used, and going round it would be wrong."""
+
+
 def proxy_for(url: str) -> str | None:
     """The HTTP proxy to reach a URL through, if any. It may hold a password: do not log it."""
     parts = urlsplit(url)
@@ -45,8 +49,10 @@ def proxy_for(url: str) -> str | None:
         return None
     if "://" not in proxy:
         proxy = f"http://{proxy}"
-    # aiohttp cannot speak SOCKS
-    return proxy if urlsplit(proxy).scheme in ("http", "https") else None
+    if urlsplit(proxy).scheme not in ("http", "https"):
+        # not quoting the proxy: it may hold a password
+        raise UnsupportedProxyError("SOCKS proxies are not supported: set HTTPS_PROXY or NO_PROXY")
+    return proxy
 
 
 class LoopbackResolver(AbstractResolver):

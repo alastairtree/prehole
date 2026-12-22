@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import dataclasses
 import os
 import queue
+import re
 import shutil
 import threading
 import time
@@ -14,6 +16,8 @@ from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
 from typing import IO, Any
+
+from filelock import BaseFileLock, FileLock
 
 from prehole.engine.events import Exchange
 from prehole.logs import har
@@ -24,6 +28,8 @@ from prehole.profile import Logging
 
 _Job = Callable[[], None]
 _IDLE_CHECK = 60.0  # how often a quiet writer looks for a new day
+_LOCK_TIMEOUT = 30.0
+_LOCK_NAME = re.compile(r"\.(\d{4}-\d{2}-\d{2})\.(?:log|har)\.lock")
 
 
 class TrafficLog:
@@ -54,14 +60,21 @@ class TrafficLog:
 
     def record(self, exchange: Exchange) -> None:
         """Queue a finished exchange. Never waits for the disk and never raises."""
+        try:
+            self._enqueue(exchange)
+        except Exception as error:
+            with contextlib.suppress(Exception):
+                self._report(f"cannot log to {self._folder}: {type(error).__name__}")
+
+    def _enqueue(self, exchange: Exchange) -> None:
         settings = self.settings
         if self._closed or not (settings.access or settings.bodies):
             return
         with contextlib.suppress(RuntimeError):
             self._loop = asyncio.get_running_loop()
-        snapshot = copy.copy(exchange)
+        snapshot = _snapshot(exchange)
         day, keep = self._today(), settings.keep_days
-        limit = int(settings.max_mb * 1024 * 1024)
+        limit = int(min(settings.max_mb * 1024 * 1024, 2**62))  # inf: no limit
         access, bodies = settings.access, settings.bodies
 
         def job() -> None:
@@ -128,6 +141,10 @@ class TrafficLog:
         for day, path in log_files(self._home, self._slug):
             if (today - day).days >= keep_days:
                 path.unlink(missing_ok=True)
+        for path in self._folder.glob(".*.lock"):
+            match = _LOCK_NAME.fullmatch(path.name)
+            if match and (today - date.fromisoformat(match[1])).days >= keep_days:
+                path.unlink(missing_ok=True)
 
     def _attempt(self, kind: str, action: Callable[[], None]) -> None:
         try:
@@ -154,20 +171,24 @@ class TrafficLog:
         self._folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         return self._folder / f"{day.isoformat()}.{suffix}"
 
+    def _lock(self, path: Path) -> BaseFileLock:
+        """Other processes may be writing the same file."""
+        return FileLock(path.with_name(f".{path.name}.lock"), timeout=_LOCK_TIMEOUT, mode=0o600)
+
     def _write_access(self, exchange: Exchange, day: date, limit: int) -> None:
         path = self._path(day, "log")
         line = format_line(exchange).encode("utf-8", "backslashreplace") + b"\n"
-        size = _size(path)
-        if size and size + len(line) > limit:
-            _trim(path, size, limit - len(line))
-        handle = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
-        with os.fdopen(handle, "r+b") as file:
-            if file.seek(0, os.SEEK_END):
-                file.seek(-1, os.SEEK_END)
-                if file.read(1) != b"\n":  # cut off mid-write: do not join two lines
-                    line = b"\n" + line
-            file.seek(0, os.SEEK_END)
-            file.write(line)
+        with self._lock(path):
+            size = _size(path)
+            if size and size + len(line) > limit:
+                _trim(path, size, limit - len(line))
+            flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(path, flags, 0o600), "a+b") as file:
+                if file.seek(0, os.SEEK_END):
+                    file.seek(-1, os.SEEK_END)
+                    if file.read(1) != b"\n":  # cut off mid-write: do not join two lines
+                        line = b"\n" + line
+                file.write(line)
 
     def _write_har(self, exchange: Exchange, day: date, limit: int) -> None:
         path = self._path(day, "har")
@@ -175,11 +196,24 @@ class TrafficLog:
         line = har.dumps(value)
         if len(line) + len(har.HEAD) + len(har.TAIL) > limit:
             line = har.dumps(_without_bodies(value))
-        har.repair(path)
-        size = _size(path)
-        if size and size + len(line) + 2 > limit:
-            _trim(path, size, limit - len(line) - 2 - len(har.HEAD), head=har.HEAD + b"\n")
-        har.append_line(path, line)
+        with self._lock(path):
+            har.repair(path)
+            size = _size(path)
+            if size and size + len(line) + 2 > limit:
+                _trim(path, size, limit - len(line) - 2 - len(har.HEAD), head=har.HEAD + b"\n")
+            har.append_line(path, line)
+
+
+def _snapshot(exchange: Exchange) -> Exchange:
+    """What is to be written, safe from the owner replacing bodies and headers afterwards."""
+    return dataclasses.replace(
+        exchange,
+        request_headers=list(exchange.request_headers),
+        response_headers=list(exchange.response_headers),
+        # new Body objects around the same bytes: large ones are not copied
+        request_body=copy.copy(exchange.request_body),
+        response_body=copy.copy(exchange.response_body),
+    )
 
 
 def _size(path: Path) -> int:

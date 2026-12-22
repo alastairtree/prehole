@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections import deque
 from collections.abc import Callable
 
 from multidict import CIMultiDict, CIMultiDictProxy
@@ -12,7 +13,8 @@ from ..secrets import Secrets
 from .events import Body, Event, EventKind, Exchange, Verdict
 from .headers import capture, mask_text
 from .policy import PolicyEngine
-from .rewrite import Masker
+from .rewrite import Decoder, Masker
+from .wire import clean
 
 
 class Config:
@@ -50,13 +52,38 @@ class Capture:
         self.body = body
         masker = Masker(secrets)
         self._stream = masker.stream() if masker else None
+        self._decoder: Decoder | None = None
+        self._blind = False  # cannot be read, so cannot be checked: keep only the size
+
+    def decode(self, encoding: str) -> bool:
+        """Keep a compressed body decoded, so a credential cannot hide in it.
+
+        True if so, and its Content-Encoding no longer describes what is captured.
+        """
+        if self._stream is None or encoding.strip().lower() in ("", "identity"):
+            return False
+        self._decoder = Decoder.for_encoding(encoding)
+        self._blind = self._decoder is None
+        return not self._blind
 
     def feed(self, chunk: bytes) -> None:
         if self._stream is None:
             self.body.feed(chunk)
-        else:
-            self.body.size += len(chunk)
+            return
+        self.body.size += len(chunk)
+        if self._blind:
+            return
+        if self._decoder is None:
             self._keep(self._stream.feed(chunk))
+            return
+        try:
+            for piece in self._decoder.pieces(chunk):
+                if len(self.body.data) >= self.body.limit:
+                    self._blind = True  # enough: do not decompress the rest for nothing
+                    return
+                self._keep(self._stream.feed(piece))
+        except ValueError:
+            self._blind = True
 
     def flush(self) -> None:
         if self._stream is not None:
@@ -66,6 +93,34 @@ class Capture:
         room = self.body.limit - len(self.body.data)
         if room > 0:
             self.body.data += data[:room]
+
+
+class Retention:
+    """Bounds the memory that the bodies of finished exchanges hold."""
+
+    def __init__(self, each: int = 64 * 1024, total: int = 32 * 1024 * 1024, count: int = 1000):
+        self._each = each
+        self._total = total
+        self._count = count
+        self._kept: deque[tuple[Exchange, int]] = deque()
+        self.held = 0
+
+    def keep(self, exchange: Exchange) -> None:
+        """Call once the logs have had the exchange: they hold on to the whole bodies."""
+        bodies = (exchange.request_body, exchange.response_body)
+        for body in bodies:
+            if len(body.data) > self._each:
+                body.data = body.data[: self._each]  # a new one: never cut in place
+        size = sum(len(body.data) for body in bodies)
+        if not size:
+            return
+        self._kept.append((exchange, size))
+        self.held += size
+        while self.held > self._total or len(self._kept) > self._count:
+            oldest, size = self._kept.popleft()
+            oldest.request_body.data = bytearray()
+            oldest.response_body.data = bytearray()
+            self.held -= size
 
 
 class Tracked:
@@ -102,8 +157,14 @@ class Tracked:
         self, status: int, reason: str, headers: CIMultiDictProxy[str] | CIMultiDict[str]
     ) -> None:
         self.ex.status = status
-        self.ex.reason = reason
+        self.ex.reason = clean(mask_text(reason, self.secrets))
         self.ex.response_headers = capture(headers, self.secrets, self.secret_headers)
+        if self.response.decode(", ".join(headers.getall("Content-Encoding", []))):
+            self.ex.response_headers = [
+                (name, value)
+                for name, value in self.ex.response_headers
+                if name.lower() != "content-encoding"
+            ]
         self.ex.first_byte_ms = (time.monotonic() - self._started) * 1000
         self.emit(EventKind.RESPONDED)
 

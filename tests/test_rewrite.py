@@ -233,7 +233,7 @@ def test_decoder_corrupt(encoding, data):
         run(decoder, data)
 
 
-@pytest.mark.parametrize("encoding", ["br", "zstd", "gzip, gzip"])
+@pytest.mark.parametrize("encoding", ["br", "zstd", "br, gzip"])
 def test_unknown_encodings(encoding):
     assert Decoder.for_encoding(encoding) is None
 
@@ -248,3 +248,45 @@ def test_content_types():
     for kind in ("image/png", "application/octet-stream", ""):
         assert not is_text(kind)
         assert not is_rewritable(kind)
+
+
+@pytest.mark.parametrize(
+    "echo",
+    [
+        SECRET,
+        SECRET.replace("+", "\\u002B").replace("3", "\\u0033"),
+        SECRET.replace("+", "%2b").replace("/", "%2F"),
+        SECRET.replace("+", "&#43;").replace("/", "&#x2F;"),
+        SECRET.replace("/", "\\/"),
+        "".join(f"\\u{ord(c):04x}" for c in SECRET),
+        "".join(f"%{ord(c):02X}" for c in SECRET),
+    ],
+)
+def test_masker_sees_through_escapes(echo):
+    masker = Masker([SECRET])
+    document = f'{{"a": "{echo}", "b": "50% & \\n s3cr"}}'.encode()
+    result = check_splits(masker.stream, document)
+    assert result == f'{{"a": "{MASK}", "b": "50% & \\n s3cr"}}'.encode()
+
+
+def test_masking_a_long_token_full_of_escapes_is_quick():
+    token = "eyJ" + "abcDEF123_-" * 180
+    masker = Masker([token, f"Bearer {token}"])
+    line = b'{"e": "eyJ% & \\n e%20 &amp; \\u0041"}\n'
+    body = line * (4_000_000 // len(line))
+    started = time.perf_counter()
+    stream = masker.stream()
+    for i in range(0, len(body), 65536):
+        stream.feed(body[i : i + 65536])
+    stream.flush()
+    assert time.perf_counter() - started < 4
+
+
+def test_decoder_pieces_are_bounded_through_layers():
+    data = gzip.compress(gzip.compress(b"\0" * 20_000_000))
+    decoder = Decoder.for_encoding("identity, gzip, gzip")
+    assert decoder is not None
+    sizes = [len(piece) for piece in decoder.pieces(data)]
+    assert max(sizes) <= 65536
+    assert sum(sizes) == 20_000_000
+    assert decoder.flush() == b""

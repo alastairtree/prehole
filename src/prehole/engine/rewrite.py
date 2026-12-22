@@ -1,64 +1,23 @@
-"""Streaming replacement of backend URLs and echoed credentials in responses; no I/O."""
+"""Streaming changes to response bodies: decoding them and replacing backend URLs; no I/O."""
 
 from __future__ import annotations
 
-import json
 import re
 import zlib
-from collections.abc import Callable, Iterable, Iterator
-from typing import Protocol
+from collections.abc import Iterator
 from urllib.parse import urlsplit
 
-MASK = "[masked by prehole]"
-MIN_SECRET = 8
+from .masker import MASK, MIN_SECRET, Masker
+from .replacer import Replacer, StreamFilter, apply
+
 # how far past a bare origin to look for the "@" that would make it userinfo
 _USERINFO_LIMIT = 256
+__all__ = ["MASK", "MIN_SECRET", "Decoder", "Masker", "UrlRewriter", "is_rewritable", "is_text"]
+
+_PIECE = 64 * 1024  # most that is decompressed in one step
+_MAX_LAYERS = 3
 # characters that may follow a bare origin, yet may also be part of userinfo
 _AMBIGUOUS = b"!$&()*+,;=]{}|`^\0"
-
-
-class StreamFilter(Protocol):
-    """Changes a body chunk by chunk."""
-
-    def feed(self, chunk: bytes) -> bytes: ...
-
-    def flush(self) -> bytes: ...
-
-
-Matches = Callable[[bytes], Iterator[tuple[int, int, bytes]]]
-Undecided = Callable[[bytes, int], int]
-
-
-class _Replacer:
-    """Replaces matches, holding back only a tail whose fate depends on bytes not yet seen."""
-
-    def __init__(self, matches: Matches, undecided: Undecided):
-        self._matches = matches
-        self._undecided = undecided  # first position >= n that cannot be judged yet
-        self._tail = b""
-
-    def feed(self, chunk: bytes) -> bytes:
-        data = self._tail + chunk
-        out, used = self._replace(data, self._undecided(data, 0))
-        self._tail = data[used:]
-        return out
-
-    def flush(self) -> bytes:
-        data, self._tail = self._tail, b""
-        return self._replace(data, len(data))[0]
-
-    def _replace(self, data: bytes, hold: int) -> tuple[bytes, int]:
-        out: list[bytes] = []
-        position = 0
-        for start, end, replacement in self._matches(data):
-            if start >= hold:
-                break
-            out += (data[position:start], replacement)
-            position = end
-            if end > hold:
-                hold = self._undecided(data, end)
-        out.append(data[position:hold])
-        return b"".join(out), hold
 
 
 class UrlRewriter:
@@ -148,65 +107,19 @@ class UrlRewriter:
         return len(data)
 
     def stream(self) -> StreamFilter:
-        return _Replacer(self._matches, self._undecided)
+        return Replacer(self._matches, self._undecided)
 
     def text(self, value: str) -> str:
         """Rewrite a whole string, such as a header value."""
-        return _apply(self.stream(), value)
-
-
-class Masker:
-    """Blanks out credentials that a response echoes."""
-
-    def __init__(self, credentials: Iterable[str]):
-        spellings: set[bytes] = set()
-        for credential in credentials:
-            if len(credential) < MIN_SECRET:
-                continue
-            escaped = json.dumps(credential)[1:-1]
-            for spelling in (credential, escaped, escaped.replace("/", "\\/")):
-                spellings.add(spelling.encode("utf-8", "surrogateescape"))
-        self._spellings = sorted(spellings, key=len, reverse=True)
-        self._pattern = re.compile(b"|".join(map(re.escape, self._spellings)) or rb"(?!)")
-
-    def __bool__(self) -> bool:
-        return bool(self._spellings)
-
-    def __repr__(self) -> str:
-        return f"Masker({len(self._spellings)} spellings)"
-
-    def _matches(self, data: bytes) -> Iterator[tuple[int, int, bytes]]:
-        for match in self._pattern.finditer(data):
-            yield match.start(), match.end(), MASK.encode()
-
-    def _undecided(self, data: bytes, start: int) -> int:
-        earliest = len(data)
-        for spelling in self._spellings:
-            position = data.find(spelling[:1], max(start, len(data) - len(spelling) + 1))
-            while 0 <= position < earliest:
-                if spelling.startswith(data[position:]):
-                    earliest = position
-                    break
-                position = data.find(spelling[:1], position + 1)
-        return earliest
-
-    def stream(self) -> StreamFilter:
-        return _Replacer(self._matches, self._undecided)
-
-    def text(self, value: str) -> str:
-        return _apply(self.stream(), value)
-
-
-def _apply(stream: StreamFilter, value: str) -> str:
-    data = value.encode("utf-8", "surrogateescape")
-    return (stream.feed(data) + stream.flush()).decode("utf-8", "surrogateescape")
+        return apply(self.stream(), value)
 
 
 class Decoder:
-    """Undoes a gzip or deflate Content-Encoding as the body arrives."""
+    """Undoes gzip and deflate Content-Encodings as the body arrives."""
 
     def __init__(self, encoding: str = "identity"):
         self._encoding = encoding
+        self._inner: Decoder | None = None  # for the encoding applied before this one
         self._engine: zlib._Decompress | None = None
         self._head = b""  # deflate: too few bytes yet to tell zlib-wrapped from raw
         self._members = 0
@@ -214,45 +127,81 @@ class Decoder:
     @classmethod
     def for_encoding(cls, content_encoding: str | None) -> Decoder | None:
         """A decoder for the header value, or None when the body cannot be decoded."""
-        name = (content_encoding or "").strip().lower() or "identity"
-        name = "gzip" if name == "x-gzip" else name
-        return cls(name) if name in ("identity", "gzip", "deflate") else None
+        names = []
+        for name in (content_encoding or "").split(","):
+            name = name.strip().lower()
+            name = "gzip" if name == "x-gzip" else name
+            if name not in ("", "identity", "gzip", "deflate"):
+                return None
+            if name in ("gzip", "deflate"):
+                names.append(name)
+        if len(names) > _MAX_LAYERS:
+            return None
+        decoder = None
+        for name in names:  # listed in the order applied, so the last is undone first
+            outer = cls(name)
+            outer._inner = decoder
+            decoder = outer
+        return decoder or cls()
+
+    def pieces(self, chunk: bytes) -> Iterator[bytes]:
+        """Decode, a bounded amount at a time, however well the input was compressed."""
+        for piece in self._own(chunk):
+            if self._inner is None:
+                yield piece
+            else:
+                yield from self._inner.pieces(piece)
 
     def feed(self, chunk: bytes) -> bytes:
+        return b"".join(self.pieces(chunk))
+
+    def _own(self, chunk: bytes) -> Iterator[bytes]:
         if self._encoding == "identity":
-            return chunk
+            if chunk:
+                yield chunk
+            return
         data = self._head + chunk
         self._head = b""
-        out: list[bytes] = []
         while data:
             if self._engine is None:
                 if self._members and not data.strip(b"\0"):
-                    break  # zero padding after the end
+                    return  # zero padding after the end
                 if self._members and self._encoding == "deflate":
                     raise ValueError("corrupt deflate data: bytes after the end")
                 if self._encoding == "gzip":
                     self._engine = zlib.decompressobj(16 + zlib.MAX_WBITS)
                 elif len(data) < 2:
                     self._head = data
-                    break
+                    return
                 else:
                     wrapped = data[0] & 0x0F == 8 and int.from_bytes(data[:2]) % 31 == 0
                     self._engine = zlib.decompressobj(zlib.MAX_WBITS if wrapped else -15)
+            engine = self._engine
             try:
-                out.append(self._engine.decompress(data))
+                piece = engine.decompress(data, _PIECE)
             except zlib.error as error:
                 raise ValueError(f"corrupt {self._encoding} data: {error}") from None
-            data = b""
-            if self._engine.eof:
-                data = self._engine.unused_data
+            data = engine.unconsumed_tail
+            if engine.eof:
+                data = engine.unused_data
                 self._engine = None
                 self._members += 1
-        return b"".join(out)
+            if piece:
+                yield piece
+            # a full piece may leave more output inside the engine, with no input left
+            while self._engine is engine and not data and len(piece) == _PIECE:
+                piece = engine.decompress(b"", _PIECE)
+                if engine.eof:
+                    data = engine.unused_data
+                    self._engine = None
+                    self._members += 1
+                if piece:
+                    yield piece
 
     def flush(self) -> bytes:
         if self._engine is not None or self._head:
             raise ValueError(f"truncated {self._encoding} data")
-        return b""
+        return b"" if self._inner is None else self._inner.flush()
 
 
 def _media_type(content_type: str) -> str:

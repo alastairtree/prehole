@@ -1,6 +1,7 @@
 import gzip
 import json
 
+import aiohttp
 import pytest
 from aiohttp import web
 
@@ -31,7 +32,8 @@ def test_proxy_for(env):
     env.setenv("NO_PROXY", ".internal,direct.example.com")
     assert net.proxy_for("https://api.example.com/x") == "http://user:pw@proxy:3128"
     assert net.proxy_for("wss://api.example.com") == "http://user:pw@proxy:3128"
-    assert net.proxy_for("http://api.example.com") is None  # only SOCKS for http
+    with pytest.raises(aiohttp.ClientConnectionError, match="SOCKS proxies are not supported"):
+        net.proxy_for("http://api.example.com")  # only SOCKS for http: never go direct
     for url in ("https://direct.example.com", "https://a.internal:8443", "https://x.localhost"):
         assert net.proxy_for(url) is None, url
     env.setenv("HTTP_PROXY", "http://plain:80")

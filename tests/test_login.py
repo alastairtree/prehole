@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 import socket
+import threading
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -12,6 +13,7 @@ from fake_idp import FakeIdP
 
 from prehole.auth.discovery import AuthError
 from prehole.auth.login import LoginFlow, login
+from prehole.cli.auth import _other_hosts
 from prehole.paths import Home
 from prehole.profile import OAuth, Profile
 from prehole.secrets import Secrets
@@ -202,3 +204,67 @@ async def test_client_credentials_has_no_browser(store, idp):
     assert token.access_token and not token.refresh_token
     with pytest.raises(AuthError, match="client credentials"):
         await LoginFlow(slug, store).start()
+
+
+async def refused(url: str) -> bool:
+    try:
+        await get(url)
+    except aiohttp.ClientConnectionError:
+        return True
+    return False
+
+
+async def test_cancelling_start_closes_the_listener(store, idp):
+    release = threading.Event()
+    opened: list[str] = []
+    slug = make(store, idp)
+    flow = LoginFlow(slug, store, open_browser=lambda u: opened.append(u) or release.wait(10))
+    task = asyncio.create_task(flow.start())
+    async with asyncio.timeout(10):
+        while not opened:
+            await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+    assert await refused(flow.redirect_uri)
+
+
+async def test_a_browser_that_never_returns_does_not_block(store, idp):
+    release = threading.Event()
+    slug = make(store, idp)
+    try:
+        async with asyncio.timeout(5):
+            async with LoginFlow(slug, store, open_browser=lambda u: release.wait(30)) as flow:
+                assert not flow.browser_opened
+    finally:
+        release.set()
+
+
+async def test_deleted_during_a_login_stays_deleted(store, idp):
+    slug = make(store, idp)
+    browsing: list[asyncio.Task] = []
+
+    def visit(url: str) -> None:
+        store.delete(slug)
+        browsing.append(asyncio.create_task(get(url)))
+
+    with pytest.raises(AuthError, match="deleted"):
+        await login(slug, store, open_browser=quiet, on_url=visit)
+    await browsing[0]
+    assert not store.home.secrets_file(slug).exists()
+
+
+@pytest.mark.parametrize(
+    ("oauth", "expected"),
+    [
+        ({"issuer": "https://sso.example"}, []),
+        ({"issuer": "https://sso.example", "token_url": "https://sso.example/t"}, []),
+        (
+            {"issuer": "https://sso.example", "token_url": "https://evil.example/t"},
+            ["evil.example"],
+        ),
+    ],
+)
+def test_login_says_where_else_tokens_come_from(oauth, expected):
+    assert _other_hosts(OAuth(**oauth)) == expected

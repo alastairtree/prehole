@@ -3,11 +3,16 @@ import gzip
 import json
 import os
 import stat
+import subprocess
+import sys
 import threading
 import zlib
 from base64 import b64decode
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any
+
+import pytest
 
 from prehole.engine.events import Body, Exchange, Verdict
 from prehole.logs import access, har, reader
@@ -43,6 +48,10 @@ def exchange(target="/api/x", *, response=b"ok", started=NOON, **kwargs) -> Exch
         "backend_url": "https://api.example.com" + target,
     }
     return Exchange(**(values | kwargs))
+
+
+def visible(folder: Path) -> list[str]:
+    return sorted(p.name for p in folder.iterdir() if not p.name.startswith("."))
 
 
 def test_access_line_round_trips():
@@ -154,9 +163,9 @@ async def test_writer_writes_and_reader_reads(tmp_path):
         log.record(item)
     await log.close()
     folder = home.log_dir("p")
-    assert sorted(p.name for p in folder.iterdir()) == ["2026-12-22.har", "2026-12-22.log"]
+    assert visible(folder) == ["2026-12-22.har", "2026-12-22.log"]
     if os.name == "posix":
-        assert {stat.S_IMODE(p.stat().st_mode) for p in folder.iterdir()} == {0o600}
+        assert {stat.S_IMODE(p.stat().st_mode) for p in folder.glob("2026*")} == {0o600}
     assert reader.days(home, "p") == [DAY]
     last = reader.access_entries(home, "p", limit=2)
     assert [e.target for e in last] == ["/3", "/4"]
@@ -208,7 +217,7 @@ async def test_size_limit_drops_the_oldest_half(tmp_path):
     for n in range(100):
         log.record(exchange(f"/{n}", response=b"x" * 500))
     await log.flush()
-    for path in home.log_dir("p").iterdir():
+    for path in home.log_dir("p").glob("2026*"):
         assert 2000 < path.stat().st_size <= 8000
     lines = reader.access_entries(home, "p")
     assert [e.target for e in lines] == [f"/{n}" for n in range(100 - len(lines), 100)]
@@ -228,12 +237,14 @@ async def test_retention_at_start_and_at_a_new_day(tmp_path):
     home = Home(tmp_path)
     folder = home.log_dir("p")
     folder.mkdir(parents=True)
-    for name in ("2026-12-19.log", "2026-12-20.har", "2026-12-21.log", "other.txt"):
+    locks = (".2026-12-19.log.lock", ".2026-12-20.har.lock")
+    for name in (*locks, "2026-12-19.log", "2026-12-20.har", "2026-12-21.log", "other.txt"):
         (folder / name).write_text("")
     now = [NOON]
     log = TrafficLog(home, "p", Logging(keep_days=3), clock=lambda: now[0])
     await log.flush()
-    assert sorted(p.name for p in folder.iterdir()) == [
+    assert not (folder / locks[0]).exists() and (folder / locks[1]).exists()
+    assert visible(folder) == [
         "2026-12-20.har",
         "2026-12-21.log",
         "other.txt",
@@ -304,3 +315,115 @@ async def test_follow_starts_without_any_log(tmp_path):
     await log.close()
     async with asyncio.timeout(5):
         assert (await waiting).target == "/first"
+
+
+_CHILD = """
+import asyncio, sys
+from pathlib import Path
+from prehole.engine.events import Exchange
+from prehole.logs.writer import TrafficLog
+from prehole.paths import Home
+from prehole.profile import Logging
+
+async def main(root, tag, max_mb):
+    log = TrafficLog(Home(Path(root)), "p", Logging(bodies=True, max_mb=max_mb), sys.exit,
+                     clock=lambda: float(sys.argv[4]))
+    print(flush=True)
+    sys.stdin.readline()  # start together
+    for n in range(150):
+        item = Exchange("p", "GET", f"/{tag}/{n}", status=200, duration_ms=1.0)
+        item.response_body.feed(b"x" * (n % 3 * 3000 + 10))
+        log.record(item)
+    await log.close()
+
+asyncio.run(main(sys.argv[1], sys.argv[2], float(sys.argv[3])))
+"""
+
+
+@pytest.mark.parametrize("max_mb", [20, 0.2])
+def test_two_processes_share_the_files(tmp_path, max_mb):
+    command = [sys.executable, "-c", _CHILD, str(tmp_path)]
+    children = [
+        subprocess.Popen(
+            [*command, tag, str(max_mb), str(NOON)], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        )
+        for tag in "ab"
+    ]
+    for child in children:
+        assert child.stdout is not None
+        child.stdout.readline()
+    for child in children:
+        assert child.stdin is not None
+        child.stdin.write(b"\n")
+        child.stdin.flush()
+    for child in children:
+        child.communicate(timeout=60)
+        assert child.returncode == 0
+    folder = Home(tmp_path).log_dir("p")
+    lines = (folder / "2026-12-22.log").read_bytes().splitlines()
+    assert all(access.parse_line(line.decode()) for line in lines)
+    entries = json.loads((folder / "2026-12-22.har").read_bytes())["log"]["entries"]
+    if max_mb == 20:
+        assert len(lines) == len(entries) == 300
+
+
+async def test_record_never_raises(tmp_path):
+    home = Home(tmp_path)
+    problems: list[str] = []
+    # a profile refuses such values, the writer copes with them all the same
+    endless = Logging.model_construct(access=True, bodies=False, max_mb=float("inf"), keep_days=14)
+    log = TrafficLog(home, "p", endless, problems.append, clock=lambda: NOON)
+    log.record(exchange())
+    await log.flush()
+    assert len(reader.access_entries(home, "p")) == 1 and not problems
+    log.settings = Logging.model_construct(access=True, max_mb="lots")
+    log.record(exchange())
+    await log.close()
+    assert len(problems) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs a file size limit")
+@pytest.mark.parametrize("existing", [0, 3])
+def test_a_failed_append_leaves_the_har_valid(tmp_path, existing):
+    import resource
+    import signal
+
+    path = tmp_path / "x.har"
+    for _ in range(existing):
+        har.append(path, har.entry(exchange()))
+    before = path.read_bytes() if existing else b""
+    old = resource.getrlimit(resource.RLIMIT_FSIZE)
+    handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (len(before) + 40, old[1]))
+        with pytest.raises(OSError):
+            har.append(path, har.entry(exchange()))
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, old)
+        signal.signal(signal.SIGXFSZ, handler)
+    assert (path.read_bytes() if path.exists() else b"") == before
+    har.append(path, har.entry(exchange()))
+    assert len(json.loads(path.read_bytes())["log"]["entries"]) == existing + 1
+
+
+async def test_bodies_replaced_after_record_are_still_written(tmp_path):
+    home = Home(tmp_path)
+    log = TrafficLog(home, "p", Logging(bodies=True), clock=lambda: NOON)
+
+    release = threading.Event()
+
+    def hang() -> None:
+        release.wait(10)
+
+    log._queue.put(hang)
+    item = exchange(response=b"kept", request_body=body(b"sent"))
+    log.record(item)
+    item.response_body.data = bytearray()
+    item.request_body = Body(0)
+    item.response_headers.clear()
+    release.set()
+    await log.close()
+    [entry] = reader.har_entries(home, "p")
+    assert entry["response"]["content"]["text"] == "kept"
+    assert entry["request"]["postData"]["text"] == "sent"
+    assert entry["response"]["headers"]

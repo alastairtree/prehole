@@ -12,7 +12,12 @@ from fake_idp import FakeIdP
 from prehole.auth.base import AuthState, SignInRequired
 from prehole.auth.discovery import AuthError
 from prehole.auth.login import login
-from prehole.auth.oauth import OAuthAuthenticator, ProviderUnavailable, logout
+from prehole.auth.oauth import (
+    OAuthAuthenticator,
+    ProviderUnavailable,
+    logout,
+    token_from_response,
+)
 from prehole.paths import Home
 from prehole.profile import OAuth, Profile
 from prehole.secrets import Secrets, Token
@@ -426,3 +431,186 @@ async def test_sends_the_id_token(store, idp):
     token = await sign_in(store, slug)
     auth = OAuthAuthenticator(slug, store)
     assert await auth.headers() == {"Authorization": f"Bearer {token.id_token}"}
+
+
+# -- trouble -----------------------------------------------------------------------------------
+
+
+class FullDisk:
+    """Make writing secrets fail, as a full disk does."""
+
+    def __init__(self, store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.full = True
+        write = store.save_secrets
+
+        def save(slug: str, secrets: Secrets) -> None:
+            if self.full:
+                raise OSError(28, "No space left on device")
+            write(slug, secrets)
+
+        monkeypatch.setattr(store, "save_secrets", save)
+
+
+async def test_a_token_that_cannot_be_saved_is_not_lost(store, idp, monkeypatch):
+    slug = make(store, idp)
+    old = await sign_in(store, slug)
+    clock, mono, changes = Clock(), Clock(), Changes()
+    auth = OAuthAuthenticator(slug, store, changes, clock=clock, monotonic=mono)
+    disk = FullDisk(store, monkeypatch)
+    clock.now += 301
+    first = await auth.headers()
+    assert first != bearer(old)
+    assert "could not be saved" in changes.messages[0]
+    auth.reload(store.secrets(slug))  # the file still has the old token
+    assert await auth.headers() == first
+    clock.now += 301
+    second = await auth.headers()  # refreshes with the newest refresh token, not the file's
+    assert second != first
+    assert idp.reuse_detected == 0
+    disk.full = False
+    mono.now += 120
+    await auth.headers()
+    saved = store.secrets(slug).token
+    assert saved and bearer(saved) == second
+    assert "token saved" in changes.messages
+
+
+async def test_saving_is_retried_in_the_background(store, idp, monkeypatch):
+    slug = make(store, idp)
+    await sign_in(store, slug)
+    clock, changes = Clock(), Changes()
+    clock.now += 301
+    auth = OAuthAuthenticator(slug, store, changes, clock=clock)
+    auth.max_backoff = 0.01
+    disk = FullDisk(store, monkeypatch)
+    await auth.start()
+    try:
+        await changes.wait_for("the new token could not be saved")
+        disk.full = False
+        await changes.wait_for("token saved")
+    finally:
+        await auth.close()
+
+
+async def test_retry_deadline_survives_waking(store, idp):
+    slug = make(store, idp)
+    await sign_in(store, slug)
+    clock, mono, changes = Clock(), Clock(), Changes()
+    clock.now += 250
+    auth = OAuthAuthenticator(slug, store, changes, clock=clock, monotonic=mono)
+    idp.token_failures = [(500, "x")] * 2000
+    await auth.start()
+    try:
+        async with asyncio.timeout(10):
+            while not auth._failures:  # the failure has been recorded
+                await asyncio.sleep(0.01)
+            auth._failures = 1500  # a long outage must neither overflow nor wait for ever
+            idp.token_failures = []
+            mono.now += auth.max_backoff + auth.min_interval + 1
+            auth.wake()
+            await changes.wait_for("token refreshed")
+    finally:
+        await auth.close()
+    assert auth._backoff(100000) == auth.max_backoff
+
+
+async def test_a_clock_jump_does_not_latch(store, idp):
+    slug = make(store, idp)
+    await sign_in(store, slug)
+    clock = Clock()
+    auth = OAuthAuthenticator(slug, store, clock=clock)
+    clock.now += 86400  # past the session's end, says this clock
+    assert await auth.headers()
+    clock.now -= 86400
+    assert await auth.headers()
+    assert auth.status().state is AuthState.READY
+
+
+async def test_a_clock_correction_does_not_stop_forced_refreshes(store, idp):
+    slug = make(store, idp)
+    await sign_in(store, slug)
+    clock, mono = Clock(), Clock()
+    clock.now += 86400
+    auth = OAuthAuthenticator(slug, store, clock=clock, monotonic=mono)
+    assert await auth.rejected(await auth.headers())
+    clock.now -= 86400
+    mono.now += 11
+    used = await auth.headers()
+    assert await auth.rejected(used)
+    assert await auth.headers() != used
+
+
+@pytest.mark.parametrize(
+    "lifetime", ["nan", "inf", "-5", 0, True, "1" + "0" * 400, 10**12, [1], "soon"]
+)
+def test_silly_lifetimes_are_unknown(lifetime):
+    body = {"access_token": "a", "expires_in": lifetime, "refresh_expires_in": lifetime}
+    token = token_from_response(body, OAuth(issuer="https://i.example"), time.time())
+    assert token.expires_at is None and token.refresh_expires_at is None
+
+
+def test_unprintable_tokens_are_refused():
+    with pytest.raises(ProviderUnavailable):
+        token_from_response({"access_token": "a\r\nX: y"}, OAuth(issuer="https://i.example"), 0)
+
+
+def test_short_lived_tokens_are_not_refreshed_constantly():
+    assert OAuthAuthenticator.min_interval >= 5
+
+
+async def test_a_huge_token_answer_is_refused(store, idp):
+    slug = make(store, idp)
+    await sign_in(store, slug)
+    clock = Clock()
+    clock.now += 301
+    idp.token_failures = [(200, " " * (2 << 20))]
+    with pytest.raises(ProviderUnavailable, match="too big"):
+        await OAuthAuthenticator(slug, store, clock=clock).headers()
+
+
+async def test_deleted_during_a_refresh_stays_deleted(store, idp):
+    slug = make(store, idp)
+    await sign_in(store, slug)
+    clock = Clock()
+    clock.now += 301
+    auth = OAuthAuthenticator(slug, store, clock=clock)
+    idp.token_delay = asyncio.Event()
+    request = asyncio.create_task(auth.headers())
+    async with asyncio.timeout(10):
+        while len(idp.token_requests) < 2:
+            await asyncio.sleep(0.01)
+    store.delete(slug)
+    idp.token_delay.set()
+    with pytest.raises(SignInRequired, match="deleted"):
+        await request
+    assert not store.home.secrets_file(slug).exists()
+    assert auth.status().state is AuthState.SIGN_IN
+    assert not await auth.rejected({})
+    assert not store.home.secrets_file(slug).exists()
+
+
+async def test_a_fixed_client_secret_recovers_without_traffic(store, idp):
+    slug = make(store, idp, secret="nope", client_id="service", flow="client_credentials")
+    changes = Changes()
+    auth = OAuthAuthenticator(slug, store, changes)
+    await auth.start()
+    try:
+        await changes.wait_for("sign-in needed")
+        assert auth.status().state is AuthState.SIGN_IN
+        fixed = store.update_secrets(slug, lambda s: setattr(s, "client_secret", idp.client_secret))
+        auth.reload(fixed)
+        await changes.wait_for("token obtained")
+        assert auth.status().state is AuthState.READY
+    finally:
+        await auth.close()
+
+
+def test_repr_hides_secrets():
+    held = Secrets(
+        local_password="S1",
+        local_key="S2",
+        client_secret="S3",
+        values={"k": "S4"},
+        token=Token(access_token="S5", refresh_token="S6", id_token="S7"),
+    )
+    assert not any(f"S{n}" in repr(held) + str(held) for n in range(1, 8))

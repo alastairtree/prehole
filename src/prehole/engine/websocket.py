@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 import aiohttp
 from aiohttp import WSCloseCode, WSMsgType, web
@@ -16,9 +17,11 @@ from ..net import proxy_for
 from . import replies
 from .events import EventKind, Verdict
 from .exchange import Config, Tracked
-from .forward import describe, prepare_response
+from .forward import describe, prepare_response, unfit
 from .headers import UnresolvedPlaceholder, mask_text
-from .localauth import first_message
+from .localauth import check_headers, first_message
+from .policy import BadPath
+from .rewrite import Masker
 from .signing import Signed, backend_url, shown_url, sign, sign_failure
 
 FIRST_MESSAGE_TIMEOUT = 10.0
@@ -83,8 +86,42 @@ class WebsocketRelay:
     target: str
     scheme: str
     message_auth: bool  # the client has yet to sign in, with its first message
+    current: Callable[[], Config]  # the settings now, which may have changed since the start
+    open_sockets: set[WebsocketRelay]  # where the server finds those it may have to close
+    revoked: asyncio.Event = field(default_factory=asyncio.Event)
+    _signed_in_with: str | bytes = ""
+    _masker: Masker | None = None
+
+    __hash__ = object.__hash__
+
+    def allowed(self, config: Config) -> bool:
+        """Whether the handshake, and the sign-in, would still be let through."""
+        auth, secrets = config.profile.local_auth, config.secrets
+        if self.message_auth and auth.mode != "none":
+            signed_in = (
+                auth.websocket_message and first_message(self._signed_in_with, auth, secrets)[0]
+            )
+        else:
+            signed_in = check_headers(self.request.headers, auth, secrets)
+        path = self.target.partition("?")[0]
+        try:
+            return signed_in and config.policy.decide("WS", path, self.request.headers).allowed
+        except BadPath:
+            return False
 
     async def run(self) -> web.StreamResponse:
+        try:
+            return await self._run()
+        finally:
+            self.open_sockets.discard(self)
+
+    def _watch(self) -> None:
+        """From now on a change of settings can close this socket."""
+        self.open_sockets.add(self)
+        if self.current() is not self.config and not self.allowed(self.current()):
+            self.revoked.set()
+
+    async def _run(self) -> web.StreamResponse:
         offered = [
             name.strip()
             for value in self.request.headers.getall("Sec-WebSocket-Protocol", [])
@@ -102,6 +139,7 @@ class WebsocketRelay:
         try:
             chosen = backend.socket.protocol
             client = await self._accept([chosen] if chosen else [])
+            self._watch()
             await self._relay(client, backend.socket, first=True)
             return client
         finally:
@@ -132,7 +170,9 @@ class WebsocketRelay:
             self.tracked.note("no valid credential in the first message", Verdict.UNAUTHORIZED)
             await _close(client, WSCloseCode.POLICY_VIOLATION, "authentication required")
             return client
+        self._signed_in_with = message.data
         self.tracked.ex.user = config.secrets.local_user
+        self._watch()
         self.tracked.emit(EventKind.RESPONDED)
         backend = await self._connect(offered)
         if isinstance(backend, web.Response):
@@ -172,6 +212,8 @@ class WebsocketRelay:
         except (aiohttp.ClientError, OSError, ValueError) as error:
             self.tracked.note(describe(error), Verdict.ERROR)
             return replies.error(502, "backend_unreachable", self.tracked.ex.note)
+        if self.config.profile.backend.mask_credentials:
+            self._masker = Masker(signed.added)
         return _Backend(socket, signed)
 
     async def _sign(self) -> Signed:
@@ -194,6 +236,9 @@ class WebsocketRelay:
 
     def _refused(self, status: int, received, signed: Signed) -> web.Response:
         """The backend's own refusal of the handshake, passed on without its body."""
+        if problem := unfit("", received):
+            self.tracked.note(problem, Verdict.ERROR)
+            return replies.error(502, "bad_response", problem)
         headers, _ = prepare_response(
             self.config, self.request, self.scheme, status, received, signed.added
         )
@@ -235,6 +280,8 @@ class WebsocketRelay:
             if message.type not in (WSMsgType.TEXT, WSMsgType.BINARY):
                 return message
             data = message.data
+            if not from_client and self._masker:
+                data = _masked(self._masker, data)
             if first:
                 first = False
                 _, data = first_message(data, self.config.profile.local_auth, self.config.secrets)
@@ -252,8 +299,18 @@ class WebsocketRelay:
     ) -> None:
         up = asyncio.create_task(self._pump(client, backend, from_client=True, first=first))
         down = asyncio.create_task(self._pump(backend, client, from_client=False, first=False))
+        revoked = asyncio.create_task(self.revoked.wait())
         try:
-            done, _ = await asyncio.wait((up, down), return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait((up, down, revoked), return_when=asyncio.FIRST_COMPLETED)
+            if revoked in done:
+                self.tracked.note("closed: no longer allowed", Verdict.DENIED)
+                why = "no longer allowed by prehole"
+                await asyncio.gather(
+                    _close(client, WSCloseCode.POLICY_VIOLATION, why),
+                    _close(backend, WSCloseCode.POLICY_VIOLATION, why),
+                )
+                await asyncio.wait((up, down), timeout=_CLOSE_TIMEOUT)
+                return
             from_client = up in done
             message = (up if from_client else down).result()
             source, sink = (client, backend) if from_client else (backend, client)
@@ -274,9 +331,16 @@ class WebsocketRelay:
                     self.request.transport.abort()
             await asyncio.wait((up, down), timeout=_CLOSE_TIMEOUT)
         finally:
-            for task in (up, down):
+            for task in (up, down, revoked):
                 task.cancel()
-            await asyncio.gather(up, down, return_exceptions=True)
+            await asyncio.gather(up, down, revoked, return_exceptions=True)
+
+
+def _masked(masker: Masker, data: str | bytes) -> str | bytes:
+    if isinstance(data, str):
+        return masker.text(data)
+    stream = masker.stream()
+    return stream.feed(data) + stream.flush()
 
 
 async def _close(

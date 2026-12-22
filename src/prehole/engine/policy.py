@@ -17,6 +17,8 @@ _METHOD_NAMES = (
 )
 METHODS = frozenset(_METHOD_NAMES.split())
 OVERRIDE_HEADERS = frozenset({"x-http-method-override", "x-method-override", "x-http-method"})
+# some frameworks route by these instead of the path that was checked
+PATH_HEADERS = frozenset({"x-original-url", "x-rewrite-url"})
 MAX_PATTERN = 1000
 
 _PARAMS_RE = re.compile(r";[^/]*")
@@ -235,13 +237,19 @@ class PolicyEngine:
             return Decision(False, f"{method} is not allowed through prehole")
         if self._read_only or self._allow or self._deny or self._read_only_allow:
             for name, value in headers.items():
-                if name.lower() in OVERRIDE_HEADERS and value.strip().upper() != method:
+                # CGI and WSGI servers cannot tell "_" from "-"
+                normal = name.lower().replace("_", "-")
+                if normal in OVERRIDE_HEADERS and value.strip().upper() != method:
                     return Decision(False, f"the {name} header could change the method")
+                if normal in PATH_HEADERS:
+                    return Decision(False, f"the {name} header could change the path")
 
         # deny sees every way a backend might read the path
         forms = dict.fromkeys((path, _collapse(once), _matching_form(twice), _collapse(twice)))
+        # a websocket opens with a GET, so denying the GET denies it too
+        methods = ("WS", "GET") if method == "WS" else (method,)
         for rule in self._deny:
-            if any(rule.matches(method, form, ignore_case=True) for form in forms):
+            if any(rule.matches(m, form, ignore_case=True) for m in methods for form in forms):
                 return Decision(False, "denied by a rule", rule.text)
 
         if self._read_only and method not in READ_METHODS:
