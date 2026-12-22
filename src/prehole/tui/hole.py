@@ -73,7 +73,7 @@ def _palette() -> list[list[RGB]]:
 _PALETTE = _palette()
 
 # xterm colours from dark to light, violet on the way to amber: nothing olive or maroon
-RAMP = (16, 232, 233, 234, 235, 17, 54, 60, 97, 98, 134, 140, 176, 175, 216, 215, 222)
+RAMP = (16, 232, 233, 234, 235, 236, 54, 60, 97, 98, 134, 140, 176, 175, 216, 215, 222)
 _GROUND = RAMP.index(233)  # the colour around the hole
 LIP = (175, 216, 215, 215, 222)
 SHUT_LIP = (89, 125, 168, 204, 211)

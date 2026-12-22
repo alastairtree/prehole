@@ -47,6 +47,16 @@ def _hex(colour: str) -> RGB:
     return value >> 16, value >> 8 & 255, value & 255
 
 
+_CUBE = frozenset(
+    (r, g, b) for r in _LEVELS for g in _LEVELS for b in _LEVELS
+)  # picked on purpose, so left as they are
+
+
+def _muddies(colour: RGB) -> bool:
+    """Too dark to round well: the frame's own, or something dimmed behind a dialog."""
+    return max(colour) < 80 or (max(colour) < 128 and colour not in _CUBE)
+
+
 # the frame: each step must stay visibly apart from the one under it
 GREYS = {_hex(style.BG): 233, _hex(style.BAR): 235, _hex(style.PANEL): 234, _hex(style.RIM): 238}
 
@@ -66,8 +76,8 @@ def _restyle(old: Style) -> Style:
     colours = []
     for colour in (old.color, old.bgcolor):
         triplet = colour.triplet if colour is not None else None
-        if triplet is not None and max(triplet) < 80:
-            colour = Color.from_rgb(*dark_grey((triplet.red, triplet.green, triplet.blue)))
+        if triplet is not None and _muddies(rgb := (triplet.red, triplet.green, triplet.blue)):
+            colour = Color.from_rgb(*dark_grey(rgb))
         colours.append(colour)
     if colours == [old.color, old.bgcolor]:
         return old
