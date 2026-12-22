@@ -22,103 +22,139 @@ read_only = true
 
 Only what differs from the defaults needs to be there.
 
-## Top level
+## How this page, the file and the settings tab fit together
 
-| Key | Default | |
-| --- | --- | --- |
-| `name` | the host name | The friendly name |
-| `url` | | The backend, with an optional base path. A request for `/x` goes to `<url>/x` |
-| `enabled` | `true` | Start it when prehole starts |
-| `recipe` | | The recipe it was made from |
-| `notes` | | Anything you want to remember |
+There is one set of settings, seen two ways. A profile file holds them in TOML tables such as
+`[listen]`. In the terminal UI, open a proxy and press ++5++ for the settings tab: each group
+there names its table, and **docs ↗** opens that section of this page.
 
-## `[listen]`: the local side
+The corner of the settings tab shows the file key of the setting you are on (`listen.port`). Press
+++k++ (++f1++ while typing in a text box), or click it, to open that setting here.
 
-| Key | Default | |
-| --- | --- | --- |
-| `port` | chosen when created | `0` picks a random free port on every start |
-| `external` | `false` | Accept connections from other machines. Opening the firewall is up to you |
-| `https` | `false` | Serve HTTPS |
-| `cert` | `"auto"` | `auto` makes a self-signed certificate and reuses it. Or the name of one from `prehole certs`, or the path of a PEM file |
-| `key` | | The private key's path, when `cert` is a path |
+In the tables below, **In the UI** is the label to look for. A label alone is on the settings tab
+(++5++). Some settings are edited where they are used, and say which tab. A dash means the file
+(or `prehole set`) is the only way.
 
-## `[local_auth]`: what tools must present
+## Top level { #top-level }
 
-| Key | Default | |
-| --- | --- | --- |
-| `mode` | `"basic"` | `basic`, `header` or `none` |
-| `header` | `"X-API-Key"` | The header for `mode = "header"` |
-| `websocket_message` | `false` | Also accept the credentials in the first websocket message, `{"type": "auth", "token": "user:password"}` |
+| Key | Default | In the UI | |
+| --- | --- | --- | --- |
+| `name`{ #name } | the host name | name | The friendly name |
+| `url`{ #url } |  | backend address | The backend, with an optional base path. A request for `/x` goes to `<url>/x` |
+| `enabled`{ #enabled } | `true` | open (also ++space++ on the surface) | Start it when prehole starts |
+| `recipe`{ #recipe } |  | - | The recipe it was made from |
+| `notes`{ #notes } |  | notes | Anything you want to remember |
 
-The user, password and key are generated. See or change them with `prehole creds NAME`. They are
-removed from the request before it goes to the backend.
+## `[listen]`: the local side { #listen }
+
+The **local port** group.
+
+| Key | Default | In the UI | |
+| --- | --- | --- | --- |
+| `port`{ #listen-port } | chosen when created | port | `0` picks a random free port on every start |
+| `external`{ #listen-external } | `false` | other machines | Accept connections from other machines. Opening the firewall is up to you |
+| `https`{ #listen-https } | `false` | https | Serve HTTPS |
+| `cert`{ #listen-cert } | `"auto"` | certificate | `auto` makes a self-signed certificate and reuses it. Or the name of one from `prehole certs`, or the path of a PEM file |
+| `key`{ #listen-key } |  | private key | The private key's path, when `cert` is a path |
+
+## `[local_auth]`: what tools must present { #local-auth }
+
+The **local credentials** group.
+
+| Key | Default | In the UI | |
+| --- | --- | --- | --- |
+| `mode`{ #local-auth-mode } | `"basic"` | tools sign in with | `basic` (username and password), `header` (a key in a header) or `none` (nothing) |
+| `header`{ #local-auth-header } | `"X-API-Key"` | key header | The header for `mode = "header"` |
+| `websocket_message`{ #local-auth-websocket-message } | `false` | websocket message | Also accept the credentials in the first websocket message, `{"type": "auth", "token": "user:password"}` |
+
+The user, password and key are generated. See or change them on the connect tab (++2++) or with
+`prehole creds NAME`. They are removed from the request before it goes to the backend.
 
 With `mode = "none"`, any program on your machine can use the proxy. Web pages cannot: prehole
 refuses requests that a browser makes on behalf of another site.
 
-## `[oauth]`: sign in with OAuth 2 or OpenID Connect
+## `[oauth]`: sign in with OAuth 2 or OpenID Connect { #oauth }
 
-| Key | Default | |
-| --- | --- | --- |
-| `issuer` | | The identity provider. The rest is discovered from it |
-| `authorize_url`, `token_url` | | For providers without discovery |
-| `client_id` | `"prehole"` | A client secret, if there is one: `prehole secret NAME client_secret` |
-| `flow` | `"browser"` | Or `client_credentials`, for a service account |
-| `scopes` | `["openid"]` | Add `offline_access` for a longer sign-in, where the provider offers it |
-| `audience` | | Sent with the sign-in, for providers that want it |
-| `extra_params` | | More parameters for the sign-in address |
-| `redirect_host` | `"127.0.0.1"` | Or `localhost`, for providers that only accept that |
-| `redirect_port` | `7734` | Where the browser comes back to. Register `http://127.0.0.1:7734/callback` with the provider |
-| `redirect_path` | `"/callback"` | |
-| `send` | `"access_token"` | Or `id_token`, for backends that check that |
+The **single sign-on** group, shown for a proxy that has an `[oauth]` table. Signing in, and the
+token's life, are on the backend sign-in tab (++3++).
 
-## `[headers]`: change requests
+| Key | Default | In the UI | |
+| --- | --- | --- | --- |
+| `issuer`{ #oauth-issuer } |  | provider | The identity provider. The rest is discovered from it |
+| `authorize_url`{ #oauth-authorize-url } |  | authorize address | For providers without discovery |
+| `token_url`{ #oauth-token-url } |  | token address | For providers without discovery |
+| `client_id`{ #oauth-client-id } | `"prehole"` | client id | A client secret, if there is one: `prehole secret NAME client_secret` |
+| `flow`{ #oauth-flow } | `"browser"` | sign-in style | Or `client_credentials`, for a service account |
+| `scopes`{ #oauth-scopes } | `["openid"]` | scopes | Add `offline_access` for a longer sign-in, where the provider offers it |
+| `audience`{ #oauth-audience } |  | audience | Sent with the sign-in, for providers that want it |
+| `extra_params`{ #oauth-extra-params } |  | extra parameters | More parameters for the sign-in address. In the UI: `name=value ;; name=value` |
+| `redirect_host`{ #oauth-redirect-host } | `"127.0.0.1"` | callback host | Or `localhost`, for providers that only accept that |
+| `redirect_port`{ #oauth-redirect-port } | `7734` | callback port | Where the browser comes back to. Register `http://127.0.0.1:7734/callback` with the provider |
+| `redirect_path`{ #oauth-redirect-path } | `"/callback"` | callback path | The path of that address |
+| `send`{ #oauth-send } | `"access_token"` | send which token | Or `id_token`, for backends that check that |
 
-| Key | Default | |
-| --- | --- | --- |
-| `set` | | Headers to add or replace, e.g. `Authorization = "Bearer {secret:token}"` |
-| `remove` | | Headers to drop |
+## `[headers]`: change requests { #headers }
 
-`{secret:NAME}` comes from the secrets file (`prehole secret NAME KEY`), and `{env:NAME}` from
-prehole's environment.
+The **headers** group.
 
-## `[policy]`: what may go through
+| Key | Default | In the UI | |
+| --- | --- | --- | --- |
+| `set`{ #headers-set } |  | add headers | Headers to add or replace, e.g. `Authorization = "Bearer {secret:token}"`. In the UI, one `Name: value` per line |
+| `remove`{ #headers-remove } |  | remove headers | Headers to drop |
 
-| Key | Default | |
-| --- | --- | --- |
-| `read_only` | `false` | Refuse everything that is not `GET`, `HEAD` or `OPTIONS` |
-| `read_only_allow` | | Exceptions, for APIs that read with `POST` |
-| `allow` | | When not empty, something here must match |
-| `deny` | | Always wins |
+`{secret:NAME}` comes from the secrets file, and `{env:NAME}` from prehole's environment. Give a
+secret its value on the backend credentials tab (++3++) or with `prehole secret NAME KEY`.
+
+## `[policy]`: what may go through { #policy }
+
+Edited on the rules tab (++4++), not in the settings.
+
+| Key | Default | In the UI | |
+| --- | --- | --- | --- |
+| `read_only`{ #policy-read-only } | `false` | 4 rules: read-only | Refuse everything that is not `GET`, `HEAD` or `OPTIONS` |
+| `read_only_allow`{ #policy-read-only-allow } |  | 4 rules: read-only lets by | Exceptions, for APIs that read with `POST` |
+| `allow`{ #policy-allow } |  | 4 rules: allow only | When not empty, something here must match |
+| `deny`{ #policy-deny } |  | 4 rules: refuse | Always wins |
 
 See [Rules](rules.md).
 
-## `[backend]`: the far side
+## `[backend]`: the far side { #backend }
 
-| Key | Default | |
-| --- | --- | --- |
-| `verify_tls` | `true` | `false` accepts any certificate. Prefer `ca_file` |
-| `ca_file` | | A PEM file to trust as well as the system's certificates |
-| `rewrite_urls` | `true` | Turn the backend's own URLs in JSON responses, redirects and `Link` headers into local ones, so that clients that follow them stay with the proxy |
-| `strip_cookies` | automatic | Keep the backend's cookies from the client. By default when prehole signs the requests |
-| `mask_credentials` | `true` | Blank out the real credential if a response echoes it |
-| `connect_timeout` | `30` | Seconds |
+The **talking to the backend** group.
 
-## `[logging]`
+| Key | Default | In the UI | |
+| --- | --- | --- | --- |
+| `verify_tls`{ #backend-verify-tls } | `true` | check certificate | `false` accepts any certificate. Prefer `ca_file` |
+| `ca_file`{ #backend-ca-file } |  | extra CA file | A PEM file to trust as well as the system's certificates |
+| `rewrite_urls`{ #backend-rewrite-urls } | `true` | rewrite addresses | Turn the backend's own URLs in JSON responses, redirects and `Link` headers into local ones, so that clients that follow them stay with the proxy |
+| `strip_cookies`{ #backend-strip-cookies } | automatic | drop cookies | Keep the backend's cookies from the client. By default when prehole signs the requests |
+| `mask_credentials`{ #backend-mask-credentials } | `true` | mask echoes | Blank out the real credential if a response echoes it |
+| `connect_timeout`{ #backend-connect-timeout } | `30` | connect timeout | Seconds |
 
-| Key | Default | |
-| --- | --- | --- |
-| `access` | `true` | One line per request, in the combined log format |
-| `bodies` | `false` | Whole requests and responses, as a HAR file |
-| `max_mb` | `20` | Per file. A file that would grow past it drops its oldest half |
-| `keep_days` | `14` | Older files are deleted |
+## `[logging]` { #logging }
 
-Files are in `~/.prehole/logs/<name>/`, one per day.
+The **logs** group.
 
-## `[client.env]`: how tools connect
+| Key | Default | In the UI | |
+| --- | --- | --- | --- |
+| `access`{ #logging-access } | `true` | request log | One line per request, in the combined log format |
+| `bodies`{ #logging-bodies } | `false` | record bodies | Whole requests and responses, as a HAR file |
+| `max_mb`{ #logging-max-mb } | `20` | size limit | Megabytes per file. A file that would grow past it drops its oldest half |
+| `keep_days`{ #logging-keep-days } | `14` | keep for | Days. Older files are deleted |
 
-What `prehole env` and `prehole exec` set, besides `PREHOLE_URL`, `PREHOLE_USER` and
-`PREHOLE_PASSWORD`. Values may use `{url}`, `{host}`, `{port}`, `{user}`, `{password}` and `{key}`.
+Files are in `~/.prehole/logs/<name>/`, one per day. To delete them all, press ++shift+x++ on the
+traffic tab (++1++), or run `prehole logs NAME --clear`.
+
+## `[client]`: variables for tools { #client }
+
+The **variables for tools** group.
+
+| Key | Default | In the UI | |
+| --- | --- | --- | --- |
+| `env`{ #client-env } |  | extra variables | Variables that `prehole env` and `prehole exec` set, besides `PREHOLE_URL` and the local credentials. In the UI, one `NAME=value` per line |
+
+Values may use `{url}`, `{host}`, `{port}`, `{user}`, `{password}` and `{key}`, which become this
+proxy's address and local credentials.
 
 ```toml
 [client.env]

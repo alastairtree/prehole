@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 
 from prehole.cli import common
 from prehole.cli.app import app
+from prehole.engine.listen import write_run_file
 from prehole.paths import Home
 from prehole.store import Store
 
@@ -340,3 +341,17 @@ def test_colour_only_on_a_terminal(home, monkeypatch):
 
 def test_names_are_made_safe_to_print():
     assert common.printable("a\x1b[2Jb") == "a�[2Jb"
+
+
+def test_logs_clear(home):
+    add("l")
+    assert "No logs to clear" in run("logs", "l", "--clear").stderr
+    folder = home.log_dir("l")
+    folder.mkdir(parents=True)
+    (folder / "2026-12-22.log").write_text("x\n")
+    assert "add -y" in run("logs", "l", "--clear", code=2).stderr
+    assert "goes alone" in run("logs", "l", "--clear", "--har", code=2).stderr
+    assert "goes with --clear" in run("logs", "l", "--yes", code=2).stderr
+    write_run_file(home, "l", "http://127.0.0.1:9")  # as when another prehole runs it
+    assert "Cleared 1 log file of l." in run("logs", "l", "--clear", "--yes").output
+    assert not (folder / "2026-12-22.log").exists()

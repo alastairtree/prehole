@@ -8,7 +8,7 @@ import re
 from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import date
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 from prehole.logs import har
 from prehole.logs.access import AccessEntry, parse_line
@@ -34,6 +34,27 @@ def log_files(home: Home, slug: str) -> Iterator[tuple[date, Path]]:
                 yield date.fromisoformat(match[1]), path
             except ValueError:
                 continue
+
+
+class Summary(NamedTuple):
+    """What a profile's logs take up."""
+
+    files: int
+    bytes: int
+    oldest: date | None
+
+
+def summary(home: Home, slug: str) -> Summary:
+    """How many log files there are, their size and the first day."""
+    files, size, oldest = 0, 0, None
+    for day, path in log_files(home, slug):
+        try:
+            size += path.lstat().st_size
+        except FileNotFoundError:
+            continue
+        files += 1
+        oldest = day if oldest is None else min(day, oldest)
+    return Summary(files, size, oldest)
 
 
 def days(home: Home, slug: str) -> list[date]:

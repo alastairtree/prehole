@@ -65,15 +65,21 @@ and `enter` opens it. Sensible defaults everywhere, so `enter` all the way throu
 **Dig** (one proxy): its card's lane stays on top. Tabs `1`-`5`:
 - *Traffic*: live table (time, method, path, status, ms, size, note), newest at the bottom, follows
   until you move up; `f` follows again. `/` filters with plain words: `post 5xx refused flow_runs`.
-  `h` picks another day from the logs. Header line: per-method counts, statuses, p50/p95.
+  `h` picks another day from the logs. `X` clears them: it asks first, saying how much goes,
+  and empties the files, the table and the counters. Header line: per-method counts, statuses, p50/p95.
 - *Connect*: the env lines and a ready `prehole exec`, `c` copies; how to change the credentials
   (`g` new ones).
-- *Sign-in* (OAuth) or *Credentials* (headers): who, since when, a bar of the token's remaining
+- *Backend sign-in* (OAuth) or *backend credentials* (headers): a line saying these go on every
+  request to the backend and never reach a tool; then who, since when, a bar of the token's remaining
   life, when the session must end, `l` sign in, `u` refresh now, `o` sign out.
 - *Rules*: read-only switch, allow and deny lists to edit, and a "try it" line: type
   `DELETE /api/x`, see the verdict and the rule while typing.
 - *Settings*: everything else, grouped, plain-language labels, each with one line of help. Saved
-  and applied as you leave a field; errors in place.
+  and applied as you leave a field; errors in place. Tables (added headers, variables for tools)
+  are a three-line box with one entry per line. Each group names its table in the file and has
+  `docs ↗`; the bottom right corner names the file key of the setting you are on, and `k` (`f1`
+  while typing) or a click opens it in `docs/reference/configuration.md`, where every setting has
+  an anchor and its label here (`tests/test_docs.py` holds the two together).
 
 **Request** (one exchange): request and response side by side (stacked when narrow): headers,
 body pretty printed and highlighted (JSON), timing. Keys: `y` copy as curl (through the proxy,
