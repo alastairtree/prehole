@@ -94,9 +94,39 @@ Credentials are masked here as everywhere. ++y++ copies the call as `curl`, goin
 ++x++ refuses calls like this one from now on, ++a++ allows them, and both show the rule first.
 ++p++ sends it again. ++b++ shows the bytes.
 
+JSON is indented for reading, whatever its size: the screen shows the first 100,000 characters or so. Copies and files are as
+the backend sent it.
+
+### Getting it out
+
+++left++ and ++right++ move between the request and the response. For the one you are on:
+
+- ++c++ copies the body: decompressed, exactly as it was sent, not laid out again.
+- ++shift+c++ copies it all: the first line, the headers and the body. Masked headers stay masked.
+- ++s++ saves the body to a file, binary ones too. It offers a free name in `~/Downloads`, and asks
+  before it overwrites anything.
+
+![Saving a response to a file](../assets/shots/save.png)
+
+The bytes screen (++b++) takes ++c++, ++shift+c++ and ++s++ as well.
+
+Copying uses the system's own clipboard (`clip.exe` on Windows and in WSL, `pbcopy`, `wl-copy`,
+`xclip` or `xsel`), so size is no trouble. Over ssh, and where there is none of these, the terminal
+is asked to copy instead. Some terminals refuse large texts or ignore the request: macOS Terminal is
+one. Then save it with ++s++, on the machine prehole runs on.
+
+Prehole keeps up to 8 MB of each body in memory. Beyond the first 64 KB of each, all of them
+together share 64 MB, and the oldest give theirs up first. When a body was cut, or
+broke off half way, the screen, the copy and the save say so. For a read (`GET`, `HEAD`, `OPTIONS`)
+the save dialog can then also send the request again and write the whole answer to the file as it
+arrives.
+
+Prehole unpacks `gzip` and `deflate`, up to 64 MB. A body with another compression, such as `br`, is
+saved as it is, and the file name says so (`report.json.br`).
+
 !!! note
-    Bodies are kept for as long as prehole runs. To keep them in the logs, turn on full captures in
-    the settings.
+    Bodies are kept for as long as prehole runs. To keep them in the logs, turn on *record bodies*
+    in the settings. A line from the access log alone has no body to copy or save.
 
 ## Backend sign-in, or backend credentials
 

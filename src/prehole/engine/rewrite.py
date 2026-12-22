@@ -144,6 +144,18 @@ class Decoder:
             decoder = outer
         return decoder or cls()
 
+    @property
+    def ended(self) -> bool:
+        """Whether what was fed so far is complete, and not cut part way."""
+        if self._encoding != "identity" and (self._engine is not None or not self._members):
+            return False
+        return self._inner is None or self._inner.ended
+
+    @property
+    def begun(self) -> bool:
+        """Whether one complete part has been decoded: what follows may be no part of it."""
+        return self._members > 0
+
     def pieces(self, chunk: bytes) -> Iterator[bytes]:
         """Decode, a bounded amount at a time, however well the input was compressed."""
         for piece in self._own(chunk):

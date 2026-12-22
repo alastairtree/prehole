@@ -411,20 +411,14 @@ async def test_large_bodies_are_streamed_both_ways(start_proxy, client, backend)
 
     backend.routes["/m"] = mirror
     proxy = await start_proxy(local_auth=NONE, logging={"bodies": True, "max_mb": 1})
-    captured = []
-    proxy.server.bus.subscribe(
-        lambda e: (
-            e.kind is EventKind.FINISHED and captured.append(len(e.exchange.response_body.data))
-        )
-    )
     payload = os.urandom(3 * 1024 * 1024)
     async with client.post(proxy.url + "/m", data=payload) as response:
         assert await response.read() == payload
     exchange = (await proxy.done())[0]
     assert exchange.request_body.size == len(payload)
-    assert captured == [1024 * 1024 // 4]  # what the logs got
-    assert len(exchange.response_body.data) == 64 * 1024  # what the history keeps
-    assert exchange.response_body.truncated
+    assert exchange.response_body.for_log().data == payload[: 1024 * 1024 // 4]  # what the logs get
+    assert exchange.response_body.data == payload  # what the history keeps
+    assert not exchange.response_body.truncated
 
 
 async def test_expect_100_continue(start_proxy, backend):

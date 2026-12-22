@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import dataclasses
 import os
 import queue
@@ -286,9 +285,9 @@ def _snapshot(exchange: Exchange) -> Exchange:
         exchange,
         request_headers=list(exchange.request_headers),
         response_headers=list(exchange.response_headers),
-        # new Body objects around the same bytes: large ones are not copied
-        request_body=copy.copy(exchange.request_body),
-        response_body=copy.copy(exchange.response_body),
+        # new Body objects around the same bytes, copied only when the log takes less
+        request_body=exchange.request_body.for_log(),
+        response_body=exchange.response_body.for_log(),
     )
 
 

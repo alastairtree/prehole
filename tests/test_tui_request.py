@@ -8,6 +8,7 @@ import json
 import shlex
 import subprocess
 import time
+import zlib
 
 import aiohttp
 import pytest
@@ -16,6 +17,7 @@ from shells import BASH
 from textual.widgets import Static
 
 from prehole.engine.events import Body, Exchange
+from prehole.logs.har import entry as har_entry
 from prehole.paths import Home
 from prehole.profile import LocalAuth, Policy, Profile
 from prehole.store import Store
@@ -27,9 +29,12 @@ from prehole.tui.request import (
     Bytes,
     Hex,
     Request,
+    Side,
     body_view,
     curl_command,
+    kept_words,
     shot_of,
+    take,
     to_allow,
 )
 
@@ -124,7 +129,11 @@ async def test_shows_copies_and_sends_again(store, backend, monkeypatch):
         await pilot.press("b")
         await until(pilot, lambda: isinstance(app.screen, Bytes))
         assert app.screen.query_one(Hex).data.startswith(b'{"name"')
-        await pilot.press("s")
+        await pilot.press("left")
+        assert app.screen.query_one(Hex).data == b'{"limit": 1}'
+        await pilot.press("right")
+        assert app.screen.query_one(Hex).data.startswith(b'{"name"')
+        await pilot.press("tab")
         assert app.screen.query_one(Hex).data == b'{"limit": 1}'
         await pilot.press("escape")
         await until(pilot, lambda: app.screen is screen)
@@ -185,6 +194,15 @@ def test_curl_quotes_what_clients_send():
     assert "http://127.0.0.1:1/a'b;$(id)?q=`x`" in words
 
 
+def test_curl_leaves_out_a_body_no_shell_would_take():
+    body = Body(1_000_000)
+    body.feed(b"x" * 500_000)
+    exchange = Exchange("p", "POST", "/a", request_body=body, duration_ms=1)
+    profile = Profile(url="http://example.test", local_auth=LocalAuth(mode="none"))
+    command = curl_command(shot_of(exchange), profile, "http://127.0.0.1:1")
+    assert len(command) < 1000 and "too long for a command" in command
+
+
 def test_bodies_are_cut_off_honestly_and_stay_harmless():
     body = Body(10)
     body.feed(b'{"a":"\x1b[31mred"}' * 3)
@@ -194,6 +212,71 @@ def test_bodies_are_cut_off_honestly_and_stay_harmless():
     binary = Body(100)
     binary.feed(b"\x00\x01\x02")
     assert "binary" in body_view(shot_of(Exchange("p", "GET", "/", response_body=binary)).response)
+
+
+GZIP = gzip.compress(b"hello " * 1000)
+RAW = zlib.compress(b"hello", wbits=-15)
+
+
+@pytest.mark.parametrize(
+    ("encoding", "body", "data", "cut"),
+    [
+        ("", b"hello", b"hello", False),
+        ("gzip", GZIP, b"hello " * 1000, False),
+        ("X-GZIP", GZIP + gzip.compress(b"more"), b"hello " * 1000 + b"more", False),
+        ("gzip, gzip", gzip.compress(GZIP), b"hello " * 1000, False),
+        ("deflate", RAW, b"hello", False),
+        ("deflate", zlib.compress(b"hello"), b"hello", False),
+        ("gzip", b"not packed", b"not packed", False),
+        ("gzip", gzip.compress(b"a") + b"trailing", b"a", False),
+        ("gzip", gzip.compress(b"x" * 101), b"x" * 100, True),
+    ],
+)
+def test_a_body_is_unpacked_as_far_as_it_goes(encoding, body, data, cut):
+    limit = 100 if cut else 1_000_000
+    taken = take(Side([("Content-Encoding", encoding)], body, len(body)), limit)
+    assert (taken.data, taken.cut, taken.packed) == (data, cut, "")
+
+
+def test_half_a_packed_body_is_not_all_of_it():
+    side = Side([("Content-Encoding", "gzip")], GZIP[:-12], len(GZIP) - 12)
+    taken = take(side, 1_000_000)
+    assert taken.cut and kept_words(side, taken) == "it broke off before the end"
+    side.running = True
+    assert not kept_words(side, taken)  # the rest may be on its way
+
+
+@pytest.mark.parametrize("encoding", ["br", "zstd", "gzip, br"])
+def test_what_cannot_be_unpacked_says_what_it_is(encoding):
+    side = Side([("Content-Encoding", encoding)], b"plain looking", 13)
+    assert take(side, 100).packed == encoding
+    assert f"{encoding}-compressed" in body_view(side).plain
+
+
+def packed_exchange(encoding: str, packed: bytes) -> Exchange:
+    headers = [("Content-Encoding", encoding)]
+    exchange = Exchange("p", "POST", "/", request_headers=headers, response_headers=headers)
+    exchange.request_body.feed(packed)
+    exchange.response_body.feed(packed)
+    exchange.duration_ms = 1
+    return exchange
+
+
+@pytest.mark.parametrize("plain", [b"\x63\x00 looks like deflate", b"c`\x00", b"text"])
+@pytest.mark.parametrize("encoding", ["deflate", "gzip"])
+def test_what_the_log_unpacked_is_not_unpacked_again(plain, encoding):
+    packed = gzip.compress(plain) if encoding == "gzip" else zlib.compress(plain)
+    shot = shot_of(json.loads(json.dumps(har_entry(packed_exchange(encoding, packed)))))
+    for side in (shot.request, shot.response):
+        assert take(side, 1000).data == plain and side.decoded
+
+
+def test_the_log_remembers_that_an_answer_broke_off():
+    exchange = Exchange("p", "GET", "/", duration_ms=1)
+    exchange.response_body.feed(b"half")
+    exchange.response_body.broken = True
+    side = shot_of(json.loads(json.dumps(har_entry(exchange)))).response
+    assert kept_words(side) == "it broke off before the end"
 
 
 async def test_allow_removes_and_adds_all_it_takes(store, backend):

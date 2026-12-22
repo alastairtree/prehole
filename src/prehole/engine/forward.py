@@ -218,7 +218,10 @@ class Forwarder:
         if self.request.method == "HEAD" or upstream.status in (204, 304):
             return response
         try:
+            body = self.tracked.ex.response_body
+            body.broken = True  # until all of it has come
             await self._pump(upstream.chunks, transform, response.write)
+            body.broken = False
             await response.write_eof()
         except _BackendBroke as broke:
             why = f"the backend broke off: {broke}"

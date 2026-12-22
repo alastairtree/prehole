@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol
 
+from .budget import HEAD, Budget
+
 _ids = itertools.count(1)
 
 
@@ -23,21 +25,64 @@ class Verdict(StrEnum):
 
 @dataclass
 class Body:
-    """A captured body: the first `limit` bytes, as sent (still compressed if it was)."""
+    """A captured body: the start of it, as sent (still compressed if it was).
+
+    It keeps at most `limit` bytes, and with a `budget` only as many beyond its first 64 KB as
+    that allows. What is kept is always the start of the body: once cut, it never grows again.
+    """
 
     limit: int
     data: bytearray = field(default_factory=bytearray)
     size: int = 0  # the real size
+    cut: bool = False  # some of it was not kept
+    broken: bool = False  # the connection ended before the body did
+    decoded: bool = False  # kept decompressed, so `data` and `size` do not compare
+    logged: int = 0  # how much the log is to get, whatever the budget says; 0: no log
+    budget: Budget | None = field(default=None, repr=False, compare=False)
+    charged: int = field(default=0, compare=False)  # what this one holds of the budget
+
+    def __del__(self) -> None:
+        if self.charged and self.budget is not None:
+            self.budget.forget(self)
 
     def feed(self, chunk: bytes) -> None:
         self.size += len(chunk)
-        room = self.limit - len(self.data)
-        if room > 0:
-            self.data += chunk[:room]
+        self.keep(chunk)
+
+    def keep(self, piece: bytes) -> None:
+        """Append as much of a piece as may be kept."""
+        if self.cut or not piece:
+            return
+        count = max(0, min(len(piece), self.limit - len(self.data)))
+        if count and self.budget is not None:
+            count = self.budget.grant(self, count)
+        if count == len(piece):
+            self.data += piece
+        else:
+            self.data += memoryview(piece)[:count]
+            self.cut = True
+
+    def cut_to(self, length: int) -> None:
+        """Keep only the first `length` bytes."""
+        if len(self.data) > length:
+            self.data = self.data[:length]  # a new one: the log writer may hold the old
+            self.cut = True
+        if self.charged and self.budget is not None:
+            self.budget.refund(self)
+
+    def for_log(self) -> Body:
+        """What the log writer gets: the same bytes, outside the budget: only what it needs."""
+        most = self.logged or HEAD
+        data, cut = self.data, self.cut
+        if len(data) > most:
+            data, cut = data[:most], True
+        return Body(
+            most, data, self.size, cut, broken=self.broken, decoded=self.decoded, logged=self.logged
+        )
 
     @property
     def truncated(self) -> bool:
-        return self.size > len(self.data)
+        return self.cut or self.size > len(self.data)
 
 
 HeaderList = list[tuple[str, str]]

@@ -105,6 +105,8 @@ def _payload(body: Body, headers: HeaderList) -> dict[str, Any]:
             result["text"] = text
     if not complete:
         result["_truncated"] = True
+    if body.broken:
+        result["_broken"] = True
     return result
 
 
@@ -138,6 +140,8 @@ def entry(exchange: Exchange) -> dict[str, Any]:
         post: dict[str, Any] = {"mimeType": sent["mimeType"], "params": [], "text": text}
         if "encoding" in sent:
             post["_encoding"] = sent["encoding"]
+        if "compression" in sent:
+            post["_compression"] = sent["compression"]
         request["postData"] = post
 
     result: dict[str, Any] = {

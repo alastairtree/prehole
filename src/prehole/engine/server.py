@@ -26,6 +26,7 @@ from ..tunnel import Lease, TunnelPool, TunnelState, TunnelStatus
 from ..via import parse_via
 from . import replies
 from .body import RequestBody, expects_continue
+from .budget import BUDGET, MOST, Budget
 from .events import Body, Bus, Event, EventKind, Exchange, Verdict
 from .exchange import Config, Retention, Tracked
 from .forward import Forwarder
@@ -114,6 +115,7 @@ class ProxyServer:
         *,
         advertise: bool = True,
         tunnels: TunnelPool | None = None,
+        budget: Budget = BUDGET,
     ) -> None:
         self.slug = slug
         self._advertise = advertise  # in a run file, for other preholes to find
@@ -128,6 +130,7 @@ class ProxyServer:
         self.history: deque[Exchange] = deque(maxlen=_HISTORY)
         self.active: dict[int, Exchange] = {}
         self.retention = Retention(count=_HISTORY)
+        self.budget = budget
         self._websockets: set[WebsocketRelay] = set()
         self.started_at: float | None = None
         self._config: Config | None = None
@@ -405,7 +408,7 @@ class ProxyServer:
         assert config is not None  # noqa: S101
         secrets = worth_masking(config.known_secrets() + self.authenticator.credentials())
         logging_ = config.profile.logging
-        limit = int(logging_.max_mb * 1024 * 1024 / 4) if logging_.bodies else 65536
+        logged = int(logging_.max_mb * 1024 * 1024 / 4) if logging_.bodies else 0
         websocket = is_websocket(request)
         exchange = Exchange(
             profile=self.slug,
@@ -415,8 +418,8 @@ class ProxyServer:
             client=request.remote or "",
             http_version=f"{request.version.major}.{request.version.minor}",
             request_headers=capture(request.headers, secrets, config.secret_headers()),
-            request_body=Body(limit),
-            response_body=Body(limit),
+            request_body=self._body(logged),
+            response_body=self._body(logged),
         )
         tracked = Tracked(exchange, self._publish, secrets, config.secret_headers())
         if tracked.request.decode(", ".join(request.headers.getall("Content-Encoding", []))):
@@ -452,6 +455,9 @@ class ProxyServer:
             self.active.pop(exchange.id, None)
             tracked.finish()
             self.retention.keep(exchange)  # after the logs have had the whole bodies
+
+    def _body(self, logged: int) -> Body:
+        return Body(max(MOST, logged), logged=logged, budget=self.budget)
 
     async def _route(
         self, config: Config, request: web.BaseRequest, tracked: Tracked, websocket: bool

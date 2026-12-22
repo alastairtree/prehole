@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest import mock
 
 os.environ["PREHOLE_HOME"] = tempfile.mkdtemp(prefix="prehole-shoot-")
 os.environ["NO_PROXY"] = "*"
@@ -285,6 +286,13 @@ async def shots(app, pilot, session, camera: Camera, out: Path) -> None:
     await pilot.press("up", "enter")
     await asyncio.sleep(0.4)
     camera.shoot(out / "request.png")
+    (person := Path(os.environ["PREHOLE_HOME"]) / "person" / "Downloads").mkdir(parents=True)
+    with mock.patch.dict(os.environ, HOME=str(person.parent), USERPROFILE=str(person.parent)):
+        await pilot.press("s")
+        await asyncio.sleep(0.4)
+        camera.shoot(out / "save.png")
+    await pilot.press("escape")
+    await asyncio.sleep(0.1)
     await pilot.press("escape")
     for key, name in (("3", "signin"), ("4", "rules"), ("5", "settings")):
         await pilot.press(key)

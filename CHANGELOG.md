@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.1
+
+- Get a request or response out of the terminal, however large. On a request, `c` copies a body,
+  `C` copies headers and body, and `s` saves a body to a file. ← and → choose the side.
+- Copying now uses the system's clipboard (Windows, WSL, macOS, Wayland or X11), so large texts
+  arrive whole. Over ssh the terminal is asked, as before, and prehole says when it may refuse.
+- Up to 8 MB of each body is kept in memory instead of 64 KB, within 64 MB for all of them beyond
+  the first 64 KB of each. A body that was cut, or whose
+  connection broke, says so.
+- A large response to a read can be sent again and saved whole, straight to a file.
+- JSON is indented whatever its size, also when only the start of it was kept. Numbers show as they were sent.
+- On the *bytes* screen, ← and → (or `tab`) change side, and `s` now saves.
+
 ## 0.4.0
 
 - Send a proxy's requests from another machine, over ssh or through a SOCKS proxy you already run:
