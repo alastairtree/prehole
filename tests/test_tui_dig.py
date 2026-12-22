@@ -453,6 +453,7 @@ def github(store: Store, url: str) -> str:
 
 async def test_connect_shows_the_tool_or_curl_for_the_chosen_shell(store, backend, monkeypatch):
     monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.setattr(ConnectTab, "system", "posix")
     slug = github(store, backend)
     app = PreholeApp(store)
     async with app.run_test(size=(120, 36)) as pilot:
@@ -557,7 +558,7 @@ async def test_connect_says_when_the_local_sign_in_breaks_the_tool(store, backen
         assert "PREHOLE_URL" in shown and "MINE" in shown
         assert "GITHUB" not in shown and "PREFECT" not in shown
         assert "this profile's own" in box(app, "vars").border_title
-        assert "curl " in text_of(app, "#run") and "curl " in text_of(app, "#exec")
+        assert "curl" in text_of(app, "#run") and "curl" in text_of(app, "#exec")
         # nothing is wrong with a proxy that asks for nothing
         store.update(slug, lambda p: setattr(p.local_auth, "mode", "none") or p)
         await app.supervisor.refresh()
@@ -595,6 +596,7 @@ async def test_the_title_and_the_curl_view_count_the_profiles_own(store, backend
 async def test_connect_for_wsl_beside_windows(store, backend, monkeypatch):
     opened = []
     monkeypatch.setattr("prehole.tui.app.browse", lambda url: opened.append(url) or True)
+    monkeypatch.setattr(ConnectTab, "system", "posix")
     slug = github(store, backend)
     keep_shell(store.home, Shell.bash)
     app = PreholeApp(store)
@@ -634,7 +636,8 @@ async def test_connect_on_a_shut_proxy_that_picks_its_port(store, backend):
         assert app.clipboard.startswith("prehole")
 
 
-async def test_the_shell_can_be_changed_when_it_cannot_be_kept(store, backend):
+async def test_the_shell_can_be_changed_when_it_cannot_be_kept(store, backend, monkeypatch):
+    monkeypatch.setenv("SHELL", "/bin/bash")
     slug = add(store, backend)
     keep_shell(store.home, Shell.bash)
     (store.home.root / "ui.json").unlink()

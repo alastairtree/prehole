@@ -170,6 +170,7 @@ class ConnectTab(VerticalScroll, can_focus=True):
         Binding("v", "reveal", "show or hide the password"),
         Binding("g", "new_credentials", "new local credentials"),
     ]
+    system = os.name  # where this prehole runs, which the lines depend on
     TOOL_KEYS: ClassVar[Keys] = [
         ("c", "copy"),
         ("r", "command"),
@@ -186,7 +187,6 @@ class ConnectTab(VerticalScroll, can_focus=True):
         self.revealed = False
         self.KEYS: Keys = self.PLAIN_KEYS
         self.curl = False  # show plain curl although there is a tool
-        self.system = os.name  # where this prehole runs, which the lines depend on
 
     @property
     def prehole(self) -> PreholeApp:
