@@ -9,19 +9,29 @@ bytes. Each screen shows less than it knows, and one key goes deeper.
 - Colours only from `prehole.style`. Amber is the accent (focus, the rim, keys). Teal is reading and
   good news, violet is writing, rose is refused or broken, gold is "look at this soon", muted is
   everything secondary. Never colour alone: a glyph or a word says the same.
-- Background `BG` everywhere, `PANEL` for raised things, borders `RIM`, focused border `AMBER`,
+- Background `BG` everywhere, `PANEL` for raised things, `BAR` for the header and key bar, borders `RIM`, focused border `AMBER`,
   always `round`. One blank column inside a border. No other border styles.
 - Words are lower case, short and calm: `open`, `shut`, `signed in`, `read-only`. Titles are the
   friendly name. No exclamation marks.
+- Colours: `tui/terminal.py` asks for full colour (`COLORTERM=truecolor`) before Textual is
+  imported, where the terminal is known to have it but does not say (Windows Terminal, WSL, ...);
+  `PREHOLE_COLORS=truecolor|256|16` overrides it. A terminal with 256 colours gets the hole's own
+  dithered ramp (`hole.py`) and greys for the dark colours (`xterm.py`). Every colour picked there
+  must survive Rich's rounding, which a test checks.
 - Motion: the hole, the lanes, a sparkline. Nothing else moves. `m` stops all of it, as do
   `PREHOLE_MOTION=0` and `NO_COLOR`-style terminals (`TEXTUAL_ANIMATIONS=none`). Idle motion is
   slow; no traffic, no work beyond the hole's own timer.
 - The top line of every screen is the same `DepthBar`:
-  `◉ prehole   surface ▸ Prefect ▸ #1042                         3 open · 1 shut   ▽ 2 deep`
-  and the bottom line the same `KeyBar`: at most seven keys for what is focused, amber key + muted
-  word, `? more` last (not while a text field has the focus, where `?` types). A click on a key
-  does what the key does; a range like `1-5` is muted and is not a button. Everything else is in
-  `?` and the command palette (`ctrl+p`).
+  `◉ prehole   surface ▸ Prefect ▸ #1042          3 open · 1 shut   ▽ 2 levels deep`
+  On the surface there is nothing to name, so it is `◉ prehole` alone and `▽ surface level`. A
+  click on a name (or `prehole`) climbs there, a click on the level indicator opens "where am i";
+  both light up under the mouse. From 30 rows up there is a blank line under it.
+- The bottom line is always the same `KeyBar`: at most seven keys for what is focused, amber key +
+  muted word, `? more` last (not while a text field has the focus, where `?` types). A click on a
+  key does what the key does; a range like `1-5` is muted and is not a button. Everything else is
+  in `?` and the command palette (`ctrl+p`).
+- Climbing more than one level goes through `PreholeApp.climb_to`, which lets the field being
+  edited save, and asks before losing what cannot be saved.
 - `q` and `ctrl+q` first take the focus off the field being edited, so that it saves; if something
   cannot be saved, they ask before leaving (again `ctrl+q` leaves). A tab may offer
   `save_pending()`, returning the problem or `None`.
@@ -41,6 +51,12 @@ one of a few dry jokes). Right: a scrolling list of `ProxyCard`s, 4 lines plus b
 │ ● signed in as ada · renews in 4m                                             │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
+
+With proxies but none open (an error counts as not open) the hole shuts: the swirl stops and goes
+dark, the lip turns rose and a board slides across it, like a no-entry sign (`Hole.set_closed`,
+0.6 s each way; at once when motion is off or it has not been seen yet). The tip reads
+`all shut` / `space opens one`. Under the tip, and on first start, `docs ↗` (key `D`, anywhere)
+opens the guides in a browser and shows their address.
 
 A shut proxy is dimmed to two lines. A proxy that needs a person (sign-in, port in use, broken
 file) says what to do and which key does it. Read-only is a filled violet-free badge in teal, and
@@ -85,10 +101,18 @@ rule they are about to add), `p` again: send it again (asks first unless it is a
 **Sign-in dialog**: opens the browser, shows the address (`c` copies) and a field to paste the
 callback address when the browser is on another machine. Closes itself when done.
 
-**Field notes** (`F`, or `ctrl+p`): twelve small finds, one per feature worth knowing, shown as
-`· · ·` and a hint until you have done it, then a little fossil glyph, its name and what it is for.
-A find shows one quiet toast. Kept in `~/.prehole/finds.json`. It is the tour, for people who skip
-tours.
+**Where am i** (`w`, a click on the level indicator, or `ctrl+p`): the hole in cross-section, a row
+per level, surface, a proxy, a request, bytes. Levels you are at or above have their names and a lit
+shaft; those above are buttons (click, or up/down and `enter`); deeper ones say how to get there.
+
+**Prehole exploration guide** (`F`, or `ctrl+p`): twelve small finds, one per feature worth
+knowing, shown as `· · ·` and a hint until you have done it, then a little fossil glyph, its name
+and what it is for. A find shows one quiet toast. Kept in `~/.prehole/finds.json`. It is the tour,
+for people who skip tours.
+
+**Starting**: `prehole` alone never imports the commands (`cli/__init__.py`), writes
+`◉ prehole   digging…` to stderr before anything heavy, and wipes it as Textual takes the screen.
+Slow imports that the first frame does not need belong inside the function that needs them.
 
 ## Rules for code
 

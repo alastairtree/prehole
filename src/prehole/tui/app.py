@@ -7,22 +7,26 @@ import gc
 import inspect
 import os
 import sys
+from collections.abc import Callable, Sequence
+from functools import partial
 from importlib import import_module
 from typing import ClassVar
 
 from textual import timer as textual_timer
 from textual.app import App
+from textual.filter import LineFilter
 from textual.message_pump import MessagePump
 from textual.screen import Screen
 from textual.theme import Theme
 
-from prehole import style
+from prehole import DOCS_URL, style
 from prehole.engine.events import Event, EventKind
 from prehole.engine.supervisor import Supervisor
 from prehole.store import Store
 from prehole.tui.base import DepthScreen, every
 from prehole.tui.commands import ProxyCommands
 from prehole.tui.traffic import clean
+from prehole.tui.xterm import DarkGreys
 
 THEME = Theme(
     name="prehole",
@@ -40,6 +44,7 @@ THEME = Theme(
     variables={
         "rim": style.RIM,
         "muted": style.MUTED,
+        "bar": style.BAR,
         "border": style.AMBER,
         "border-blurred": style.RIM,
         "input-selection-background": f"{style.AMBER} 30%",
@@ -63,6 +68,22 @@ if sys.platform == "win32":
     textual_timer.sleep = asyncio.sleep
 
 
+# these take the terminal over, and wait for the person there
+_TEXT_BROWSERS = {"elinks", "links", "links2", "lynx", "w3m", "www-browser"}
+
+
+def _browse(url: str) -> None:
+    """Open a page, unless the only browser there is would take over the terminal."""
+    import webbrowser
+
+    try:
+        browser = webbrowser.get()
+    except webbrowser.Error:
+        return
+    if os.path.basename(getattr(browser, "name", "") or "") not in _TEXT_BROWSERS:  # noqa: PTH119
+        browser.open(url)
+
+
 async def _handled(node: MessagePump) -> None:
     """Wait until a node has dealt with everything sent to it so far."""
     done = asyncio.Event()
@@ -81,7 +102,9 @@ class PreholeApp(App[None]):
         ("q", "quit", "quit"),
         ("question_mark", "guide", "all keys"),
         ("m", "motion", "motion on/off"),
-        ("F", "field_notes", "field notes"),
+        ("F", "exploration_guide", "exploration guide"),
+        ("w", "where_am_i", "where am i"),
+        ("D", "docs", "open the docs"),
     ]
     FPS: ClassVar[int] = 15
 
@@ -94,7 +117,15 @@ class PreholeApp(App[None]):
         )
         self._waiting: list[Event] = []
         self._asking: Screen | None = None
+        self._greys = DarkGreys()
+        self._climbing = False
         self.register_theme(THEME)
+
+    def get_line_filters(self) -> Sequence[LineFilter]:
+        filters = super().get_line_filters()
+        if self.console.color_system == "256":
+            return [*filters, self._greys]
+        return filters
 
     def get_theme_variable_defaults(self) -> dict[str, str]:
         """So the stylesheet can use $rim and friends before the theme is chosen."""
@@ -108,7 +139,8 @@ class PreholeApp(App[None]):
         from prehole.tui.surface import Surface
 
         await self.push_screen(Surface())
-        self.call_after_refresh(self._settle)
+        # after the first frame is on its way to the terminal, which importing would hold up
+        self.set_timer(0.2, self._settle)
 
     def _settle(self) -> None:
         """Get the slow things over with while there is no traffic to hold up."""
@@ -117,6 +149,7 @@ class PreholeApp(App[None]):
         # what is loaded by now stays, and going through all of it stalled requests for 100 ms
         gc.collect()
         gc.freeze()
+        gc.enable()
 
     def _deliver(self) -> None:
         if not self._waiting:
@@ -132,6 +165,7 @@ class PreholeApp(App[None]):
                     screen.refresh_bar()
 
     async def on_unmount(self) -> None:
+        gc.enable()
         gc.unfreeze()
         await self.supervisor.close()
 
@@ -171,14 +205,20 @@ class PreholeApp(App[None]):
         for screen in list(self.screen_stack):
             await self._leave_field(screen)
         for screen in list(self.screen_stack):
-            for pane in screen.query("TabPane"):
-                for tab in pane.children:
-                    if save := getattr(tab, "save_pending", None):
-                        problem = save()
-                        if inspect.isawaitable(problem):
-                            problem = await problem
-                        if problem:
-                            return problem
+            if problem := await self._unsaved(screen):
+                return problem
+        return None
+
+    async def _unsaved(self, screen: Screen) -> str | None:
+        """Ask a screen's tabs to save; what one of them could not, if anything."""
+        for pane in screen.query("TabPane"):
+            for tab in pane.children:
+                if save := getattr(tab, "save_pending", None):
+                    problem = save()
+                    if inspect.isawaitable(problem):
+                        problem = await problem
+                    if problem:
+                        return problem
         return None
 
     async def _leave_field(self, screen: Screen) -> None:
@@ -199,11 +239,12 @@ class PreholeApp(App[None]):
         self.notify(f"{clean(what)} copied", timeout=2, markup=False)
 
     def found(self, key: str) -> None:
-        """The person used a feature worth a field note (see notes.py)."""
-        from prehole.tui.notes import find
+        """The person used a feature the exploration guide has a find for."""
+        from prehole.tui.exploration import find
 
-        if note := find(self.store.home, key):
-            self.notify(f"{note.glyph} {note.name}", title="field note", timeout=4)
+        if new := find(self.store.home, key):
+            title = "prehole exploration guide"
+            self.notify(f"{new.glyph} {new.name}", title=title, timeout=4)
 
     def action_motion(self) -> None:
         self.motion = not self.motion
@@ -216,6 +257,43 @@ class PreholeApp(App[None]):
         self.found("motion")
 
     # -- navigation -----------------------------------------------------------------------------
+
+    def climb_to(self, level: Screen) -> None:
+        """Climb back up to a level that is open, saving on the way as leaving by esc does."""
+        if self._climbing or level not in self.screen_stack:
+            return
+        self._climbing = True
+        # a worker: the fields that save need the app's messages to keep moving
+        self.run_worker(self._climb_to(level), group="climb", exit_on_error=False)
+
+    async def _climb_to(self, level: Screen) -> None:
+        from prehole.tui.dialogs import Confirm
+
+        try:
+            while level in self.screen_stack and self.screen is not level:
+                top = self.screen
+                if isinstance(top, DepthScreen):
+                    await self._leave_field(top)
+                    problem = await self._unsaved(top)
+                    if problem and not await self.push_screen_wait(
+                        Confirm("leave without saving?", clean(problem), "leave it")
+                    ):
+                        return
+                await self.pop_screen()
+        finally:
+            self._climbing = False
+
+    def action_where_am_i(self) -> None:
+        from prehole.tui.where import WhereAmI
+
+        if isinstance(self.screen, DepthScreen):  # not over a dialog that wants an answer
+            self.push_screen(WhereAmI())
+
+    def action_docs(self) -> None:
+        """Open the guides in a browser; the address too, for a machine that has none."""
+        self.notify(DOCS_URL, title="the docs", timeout=8, markup=False)
+        # off the loop: starting a browser can take seconds
+        self.run_worker(partial(_browse, DOCS_URL), thread=True, exit_on_error=False)
 
     def dig(self, slug: str, tab: str = "traffic") -> None:
         from prehole.tui.dig import Dig
@@ -251,11 +329,13 @@ class PreholeApp(App[None]):
 
         self.push_screen(Guide())
 
-    def action_field_notes(self) -> None:
-        from prehole.tui.notes import FieldNotes
+    def action_exploration_guide(self) -> None:
+        from prehole.tui.exploration import ExplorationGuide
 
-        self.push_screen(FieldNotes())
+        self.push_screen(ExplorationGuide())
 
 
-def run(store: Store | None = None) -> None:
-    PreholeApp(store).run()
+def run(store: Store | None = None, *, ready: Callable[[], None] = lambda: None) -> None:
+    app = PreholeApp(store)
+    ready()
+    app.run()

@@ -30,7 +30,7 @@ client ──> listener ──> host check ──> local auth ──> policy ─
 | `auth/oauth.py`, `auth/login.py`, `auth/discovery.py` | Token lifecycle, browser sign-in, finding out how a backend wants to be signed in to |
 | `tls.py` | Client TLS contexts (system trust store), local certificates |
 | `logs/` | Access log, HAR capture, retention, reading them back |
-| `cli.py` | Every feature as a one-liner |
+| `cli/` | Every feature as a one-liner; `cli/__init__.py` opens the UI without loading them |
 | `tui/` | The terminal UI |
 
 `engine`, `auth` and `logs` never import `cli` or `tui`.

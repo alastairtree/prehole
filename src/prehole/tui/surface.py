@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Iterable
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 from rich.text import Text
 from textual.binding import Binding, BindingType
@@ -14,9 +14,13 @@ from textual.widgets import Static
 
 from prehole import style
 from prehole.engine.events import Event, EventKind, Verdict
-from prehole.tui.base import DepthScreen, Keys, every
+from prehole.engine.server import ProxyState
+from prehole.tui.base import ROOMY, DepthScreen, Keys, every
 from prehole.tui.card import BrokenCard, Card, ProxyCard
 from prehole.tui.hole import Hole
+
+if TYPE_CHECKING:
+    from prehole.tui.app import PreholeApp
 
 WIDE = 100  # columns: under this there is no room for the hole
 _TIP_SECONDS = 20
@@ -35,11 +39,34 @@ TIPS = (
     "m holds everything still",
     "What goes down\nis written down.",
 )
+ALL_SHUT = Text.assemble(
+    ("all shut", style.ROSE),
+    "\n",
+    ("space", f"bold {style.AMBER}"),
+    (" opens one", style.MUTED),
+)
 
 PITCH = (
     "Prehole opens a local door to an API, does the hard sign-in for you,\n"
     "and shows every request that goes through."
 )
+
+
+class DocsLink(Static):
+    """`docs ↗`: the guides on the web. A click or `D` opens them."""
+
+    DEFAULT_CSS = f"""
+    DocsLink {{ width: auto; height: 1; padding: 0 1; }}
+    DocsLink:hover {{ background: {style.RIM}; }}
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            Text.assemble(("docs ↗", f"underline {style.TEXT}"), ("  D", f"bold {style.AMBER}"))
+        )
+
+    def on_click(self) -> None:
+        cast("PreholeApp", self.app).action_docs()
 
 
 class Surface(DepthScreen):
@@ -51,15 +78,20 @@ class Surface(DepthScreen):
     Surface #left Hole {{ margin-top: 1; }}
     Surface #totals {{ margin-top: 1; width: 32; text-align: center; }}
     Surface #tip {{ margin-top: 1; width: 32; text-align: center; color: {style.MUTED}; }}
+    Surface #left Center {{ height: auto; margin-top: 1; }}
+    Surface.short #left Hole {{ height: 13; margin-top: 0; }}
     Surface #cards {{ width: 1fr; padding: 0 1 0 0; scrollbar-size-vertical: 1; }}
     Surface.narrow #left {{ display: none; }}
     Surface.narrow #cards {{ padding: 0 1; }}
     Surface #first {{ height: 1fr; align: center middle; }}
+    Surface.short #first {{ padding-top: 1; }}
     Surface #first Center {{ height: 1fr; max-height: 22; }}
     Surface #first Hole {{ width: 56; height: 100%; }}
     Surface #first Static {{ width: 100%; text-align: center; }}
     Surface #pitch {{ color: {style.TEXT}; margin-top: 1; }}
-    Surface #start {{ margin: 1 0; }}
+    Surface #start {{ margin: 1 0 0 0; }}
+    Surface #first > Center {{ margin-bottom: 0; }}
+    Surface #first > #docs {{ height: auto; margin: 1 0; }}
     """
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("n", "new", "new proxy"),
@@ -73,6 +105,7 @@ class Surface(DepthScreen):
         self._broken: dict[str, BrokenCard] = {}
         self._tip = random.randrange(len(TIPS))  # noqa: S311
         self._empty: bool | None = None
+        self._shut = False
 
     @property
     def crumb(self) -> str:
@@ -90,16 +123,21 @@ class Surface(DepthScreen):
                 ),
                 id="start",
             )
+            with Center(id="docs"):
+                yield DocsLink()
         first.display = False
         with Horizontal(id="main"):
             with Vertical(id="left"):
                 yield Hole(motion=motion, id="hole")
                 yield Static(id="totals")
                 yield Static(TIPS[self._tip], id="tip")
+                with Center():
+                    yield DocsLink()
             yield VerticalScroll(id="cards", can_focus=False)
 
     def on_mount(self) -> None:
         self.set_class(self.app.size.width < WIDE, "narrow")
+        self.set_class(self.app.size.height < ROOMY, "short")
         self.reconcile()
         every(self, 1, self._second)
         every(self, _TIP_SECONDS, self._next_tip)
@@ -108,6 +146,7 @@ class Surface(DepthScreen):
 
     def on_resize(self) -> None:
         self.set_class(self.size.width < WIDE, "narrow")
+        self.set_class(self.size.height < ROOMY, "short")
 
     def on_screen_resume(self) -> None:
         self.reconcile()
@@ -156,9 +195,19 @@ class Surface(DepthScreen):
             else:
                 self._broken[slug].set_broken(entry)
         self._totals()
+        self._all_shut(
+            bool(proxies) and not any(p.state is ProxyState.RUNNING for p in proxies.values())
+        )
         if self.focused is None:
             self.call_after_refresh(self._ensure_focus)
         self.refresh_keys()
+
+    def _all_shut(self, shut: bool) -> None:
+        """With nothing open nothing can go down, and the hole shows it."""
+        self.query_one("#hole", Hole).set_closed(shut)
+        if shut != self._shut:
+            self._shut = shut
+            self.query_one("#tip", Static).update(ALL_SHUT if shut else TIPS[self._tip])
 
     def _show_first(self, empty: bool) -> None:
         self._empty = empty
@@ -242,7 +291,8 @@ class Surface(DepthScreen):
 
     def _next_tip(self) -> None:
         self._tip = (self._tip + 1) % len(TIPS)
-        self.query_one("#tip", Static).update(TIPS[self._tip])
+        if not self._shut:
+            self.query_one("#tip", Static).update(TIPS[self._tip])
 
     def _drip(self) -> None:
         """The first-start hole is not quite empty."""

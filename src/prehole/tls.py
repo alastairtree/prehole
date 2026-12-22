@@ -14,10 +14,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import truststore
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from filelock import FileLock
 
 from prehole.paths import Home
@@ -64,6 +60,8 @@ def client_context(backend: Backend) -> ssl.SSLContext:
 
 
 def _read_info(name: str, cert_path: Path, key_path: Path) -> CertInfo:
+    from cryptography import x509  # here: slow to import, and most never need it
+
     try:
         cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
     except FileNotFoundError:
@@ -119,6 +117,11 @@ def generate_cert(
     It is constrained to its own hosts, so whoever trusts it does not trust the key holder
     with any other site.
     """
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
     if not _NAME.fullmatch(name):
         raise TlsError(f"{name!r} cannot name a certificate: use letters, digits, . _ -")
     if not hosts:

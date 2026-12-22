@@ -10,6 +10,12 @@ ModalScreen { background: $background 70%; }
     scrollbar-size-horizontal: 1;
 }
 
+/* the header and the key bar stand a little above the ground */
+DepthBar, KeyBar { background: $bar; }
+DepthScreen.roomy DepthBar { margin-bottom: 1; }
+Request.roomy #head { margin-top: 0; }
+Bytes.roomy Hex { margin-top: 0; }
+
 /* fields */
 Input {
     border: round $rim;

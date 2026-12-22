@@ -141,7 +141,7 @@ def test_har_file_stays_valid_and_recovers(tmp_path):
     assert len(path.read_bytes().splitlines()) == 5
     assert stat.S_IMODE(path.stat().st_mode) == 0o600 or os.name != "posix"
     whole = path.read_bytes()
-    for cut in (len(whole) - 3, len(whole) - 40, 20, len(har.HEAD) + 2):
+    for cut in (len(whole) - 3, len(whole) - 40, 20, len(har.head()) + 2):
         path.write_bytes(whole[:cut])
         har.append(path, har.entry(exchange("/after")))
         targets = [e["_target"] for e in json.loads(path.read_bytes())["log"]["entries"]]
