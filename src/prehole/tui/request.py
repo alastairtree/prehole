@@ -5,15 +5,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import json
 import ssl
 import time
-import zlib
-from collections.abc import Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeVar
 
 import aiohttp
 from pydantic import ValidationError
@@ -39,19 +39,27 @@ from prehole import style
 from prehole.engine.events import Event, Exchange, HeaderList, Verdict
 from prehole.engine.headers import HOP_BY_HOP, MASK
 from prehole.engine.policy import BadPath, PolicyEngine, rule_for
-from prehole.engine.server import ProxyState
+from prehole.engine.rewrite import Decoder
+from prehole.engine.server import ProxyServer, ProxyState
 from prehole.logs.access import AccessEntry
 from prehole.profile import HEADER_NAME_RE, READ_METHODS, Policy, Profile
+from prehole.save import default_folder, free_path, suggested_name
 from prehole.shell import Shell, curl, current, quote, variable
 from prehole.store import StoreError
-from prehole.tui.base import DepthScreen
+from prehole.tui.base import DepthScreen, Keys
 from prehole.tui.dialogs import Confirm
+from prehole.tui.indent import indented
+from prehole.tui.takeout import Again, SaveAs
 from prehole.tui.traffic import clean, rule_of
 
-_DECODED_LIMIT = 4 * 1024 * 1024
+_DECODED_LIMIT = 4 * 1024 * 1024  # decompressed for reading
+_WHOLE_LIMIT = 64 * 1024 * 1024  # decompressed for copying and saving
 _SHOWN_CHARS = 100_000
-_PRETTY_BYTES = 1024 * 1024  # json.loads cannot be interrupted, so more than this is shown as sent
+_COMMAND_BYTES = 64 * 1024  # the most of a body put into a curl command
 _COLOURED_LINE = 4000
+_QUICK = 1024 * 1024  # a body of no more than this is copied without a detour
+T = TypeVar("T")
+_PACKED = {"br": ".br", "zstd": ".zst", "compress": ".Z"}
 _INLINE_BYTES = 4000  # a body this small is laid out at once, the rest away from the event loop
 
 THEME = ANSISyntaxTheme(
@@ -75,6 +83,9 @@ class Side:
     body: bytes = b""  # as captured
     size: int = 0  # as it really was
     truncated: bool = False
+    broken: bool = False  # the connection ended before it did
+    decoded: bool = False  # kept decompressed, so `body` and `size` do not compare
+    running: bool = False  # more may come
 
     def header(self, name: str) -> str:
         return next((v for k, v in self.headers if k.lower() == name), "")
@@ -109,9 +120,9 @@ class Shot:
 
 def _from_exchange(e: Exchange) -> Shot:
     def side(headers: HeaderList, body: Any) -> Side:
-        data = bytes(body.data)
-        # blanking credentials changes lengths, so only a full buffer means cut short
-        return Side(headers, data, body.size, body.truncated and len(data) >= body.limit)
+        broken, running = e.done and body.broken, not e.done
+        # blanking credentials changes lengths, so comparing them does not say if it was cut
+        return Side(headers, bytes(body.data), body.size, body.cut, broken, body.decoded, running)
 
     return Shot(
         name=f"#{e.id}",
@@ -171,6 +182,15 @@ def _from_har(entry: dict[str, Any]) -> Shot:
         request=Side(headers(request), sent, request.get("bodySize") or len(sent)),
         response=Side(headers(response), back, response.get("bodySize") or len(back)),
     )
+    # the log unpacks what it can, and leaves the header that says it is packed
+    for side, part, how in (
+        (shot.request, post, "_encoding"),
+        (shot.response, content, "encoding"),
+    ):
+        packed = side.header("content-encoding").strip().lower() not in ("", "identity")
+        unpacked = how not in part or "compression" in part or "_compression" in part
+        side.decoded = packed and unpacked
+    shot.response.broken = bool(content.get("_broken"))
     if entry.get("_truncated"):
         shot.request.truncated = shot.request.size > len(sent)
         shot.response.truncated = bool(content.get("_truncated"))
@@ -206,18 +226,61 @@ def shot_of(source: object) -> Shot:
 # -- bodies ---------------------------------------------------------------------------------
 
 
-def decoded(side: Side) -> bytes:
-    """The body with gzip or deflate undone, as far as what was captured allows."""
+@dataclass(frozen=True)
+class Taken:
+    """What there is to have of a body, and what must be said about it."""
+
+    data: bytes
+    cut: bool = False  # the body was longer than this
+    over: bool = False  # cut because it unpacks to more than was asked for
+    packed: str = ""  # the compression it still has, as prehole cannot undo it
+    unpacked: bool = False
+
+
+def take(side: Side, most: int) -> Taken:
+    """The body, unpacked if it is compressed, but no more than `most` of what that gives."""
     encoding = side.header("content-encoding").strip().lower()
-    windows = {"gzip": (31,), "x-gzip": (31,), "deflate": (15, -15)}.get(encoding)
-    if not windows or not side.body:
-        return side.body
-    for window in windows:
-        try:
-            return zlib.decompressobj(window).decompress(side.body, _DECODED_LIMIT)
-        except zlib.error:
-            continue
-    return side.body  # already decoded (the HAR log keeps it that way), or broken
+    if side.decoded or not side.body or encoding in ("", "identity"):
+        return Taken(side.body, side.truncated)
+    if (decoder := Decoder.for_encoding(encoding)) is None:
+        return Taken(side.body, side.truncated, packed=encoding)
+    out = bytearray()
+    try:
+        for piece in decoder.pieces(side.body):
+            out += piece
+            if len(out) > most:
+                return Taken(bytes(memoryview(out)[:most]), cut=True, over=True, unpacked=True)
+    except ValueError:
+        if not out:  # it is not what its header says
+            return Taken(side.body, side.truncated)
+        return Taken(bytes(out), side.truncated or not decoder.begun, unpacked=True)
+    return Taken(bytes(out), side.truncated or not decoder.ended, unpacked=True)
+
+
+def kept_words(side: Side, taken: Taken | None = None) -> str:
+    """What is missing of a body, or "" if nothing is."""
+    if taken is not None and taken.over:
+        return f"only the first {style.human_bytes(len(taken.data))} of it, which unpacks to more"
+    if side.truncated:
+        if not side.body:
+            return "none of it was kept"
+        of = ""
+        if side.size > len(side.body) and not side.decoded:
+            of = f" of {style.human_bytes(side.size)}"
+        return f"only the first {style.human_bytes(len(side.body))}{of} were kept"
+    if side.broken or (taken is not None and taken.cut and not side.running):
+        return "it broke off before the end"
+    return ""
+
+
+def head_text(shot: Shot, which: str) -> str:
+    """The request or status line and the headers, as they were kept."""
+    if which == "request":
+        first, side = f"{shot.method} {shot.target} HTTP/1.1", shot.request
+    else:
+        first = f"HTTP/1.1 {shot.status} {shot.reason}".rstrip() if shot.status else "no answer yet"
+        side = shot.response
+    return "\n".join([first, *(f"{name}: {value}" for name, value in side.headers)])
 
 
 def as_text(data: bytes) -> str | None:
@@ -231,46 +294,51 @@ def as_text(data: bytes) -> str | None:
     return None
 
 
-def _pretty(text: str) -> str:
-    """JSON indented, only as far as will be shown; unchanged if it is not JSON."""
-    try:
-        chunks = json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(json.loads(text))
-        out, size = [], 0
-        for chunk in chunks:
-            out.append(chunk)
-            size += len(chunk)
-            if size > _SHOWN_CHARS:  # deep nesting indents to many times the size
-                break
-    except (ValueError, RecursionError):
-        return text
-    return "".join(out)
-
-
 def body_view(side: Side) -> Text:
     """The body for reading: pretty, highlighted, and free of anything a terminal would obey."""
     if not side.size and not side.body:
         return Text("no body", style.MUTED)
-    data = decoded(side)
-    text = as_text(data)
+    taken = take(side, _DECODED_LIMIT)
+    data = taken.data
+    text = None if taken.packed else as_text(data)
     if text is None:
-        return Text(f"binary, {style.human_bytes(side.size)} · b shows the bytes", style.MUTED)
+        kind = f"{clean(taken.packed)[:20]}-compressed" if taken.packed else "binary"
+        out = Text(f"{kind}, {style.human_bytes(side.size)} · b shows the bytes", style.MUTED)
+        out.append(", s saves it")
+        if side.truncated:
+            out.append(f"\n{kept_words(side)}", style.GOLD)
+        return out
     if not text:
         return Text(f"{style.human_bytes(side.size)}, not captured", style.MUTED)
     mime = side.header("content-type").lower()
-    lexer = "text"
+    text = text.removeprefix("\ufeff").rstrip()
+    lexer, read = "text", min(len(text), _SHOWN_CHARS)  # how much of it there is room for
+    shortened, part = read < len(text), text[:read]
     if "json" in mime or text.lstrip()[:1] in ("{", "["):
         lexer = "json"
-        if len(data) <= _PRETTY_BYTES:
-            text = _pretty(text)
+        if laid := indented(text, _SHOWN_CHARS):
+            # one value alone can be longer than there is room for
+            read = max(0, laid[1] - max(0, len(laid[0]) - _SHOWN_CHARS))
+            shortened = read < len(text)
+            part, text = text[:read], laid[0]
     elif "xml" in mime or "html" in mime:
         lexer = "html" if "html" in mime else "xml"
-    shortened = len(text) > _SHOWN_CHARS
     text = clean(text[:_SHOWN_CHARS].replace("\r\n", "\n").expandtabs(2), keep="\n")
     out = Syntax(text, lexer, theme=THEME).highlight(text)
     out.rstrip()
     if side.truncated or shortened:
-        shown = style.human_bytes(len(text.encode("utf-8", "replace")))
-        out.append(f"\n… cut off: showing {shown} of the body", style.GOLD)
+        shown = style.human_bytes(len(part.encode("utf-8", "replace")))
+        out.append(f"\n… cut off: showing {shown}", style.GOLD)
+        if side.truncated:
+            out.append(f"\n{kept_words(side)}\nc copies that, s saves it", style.GOLD)
+        elif taken.over:
+            more = style.human_bytes(len(data))
+            out.append(f" of more than {more}\nc copies it, s saves it", style.GOLD)
+        else:
+            full = style.human_bytes(len(data))
+            out.append(f" of {full}\nc copies all, s saves it", style.GOLD)
+    if not side.truncated and not taken.over and (missing := kept_words(side, taken)):
+        out.append(f"\n… {missing}", style.GOLD)
     return out
 
 
@@ -300,7 +368,7 @@ def laid_out(side: Side, note: str) -> Laid:
 
 
 def _is_small(side: Side) -> bool:
-    return len(side.body) <= _INLINE_BYTES and len(decoded(side)) <= _INLINE_BYTES
+    return len(side.body) <= _INLINE_BYTES and not take(side, _INLINE_BYTES).over
 
 
 def _folds(line: str, width: int) -> list[int]:
@@ -426,6 +494,8 @@ def curl_command(shot: Shot, profile: Profile, url: str, shell: Shell = Shell.ba
     elif mode == "header":
         words += ["-H", f'"{profile.local_auth.header}: {variable("PREHOLE_KEY", shell)}"']
     body, why = _body_to_repeat(shot)
+    if len(body) > _COMMAND_BYTES:  # no shell takes that much
+        body, why = b"", "the body is too long for a command: s saves it, for --data-binary @FILE"
     text = as_text(body) if body else ""
     notes = [why] if why else []
     if text is None:
@@ -442,10 +512,18 @@ def curl_command(shot: Shot, profile: Profile, url: str, shell: Shell = Shell.ba
     return "".join(f"# {note}\n" for note in notes) + command
 
 
-async def send_again(
-    shot: Shot, profile: Profile, url: str, env: dict[str, str], cafile: Path | None
-) -> tuple[int, float]:
-    """Send the request through the proxy once more. Returns the status and milliseconds."""
+@contextlib.asynccontextmanager
+async def repeated(
+    shot: Shot,
+    profile: Profile,
+    url: str,
+    env: dict[str, str],
+    cafile: Path | None,
+    *,
+    timeout: aiohttp.ClientTimeout,
+    decompress: bool = False,
+) -> AsyncGenerator[aiohttp.ClientResponse]:
+    """The request sent through the proxy once more, and what answers it."""
     body, why = _body_to_repeat(shot)
     if why:
         raise ValueError(why)
@@ -466,10 +544,9 @@ async def send_again(
     if cafile is not None:
         context = ssl.create_default_context()
         context.load_verify_locations(cafile=cafile)
-    began = time.monotonic()
     async with (
         aiohttp.ClientSession(
-            cookie_jar=aiohttp.DummyCookieJar(), trust_env=False, auto_decompress=False
+            cookie_jar=aiohttp.DummyCookieJar(), trust_env=False, auto_decompress=decompress
         ) as session,
         session.request(
             shot.method,
@@ -478,12 +555,202 @@ async def send_again(
             data=body or None,
             allow_redirects=False,
             ssl=context,
-            timeout=aiohttp.ClientTimeout(total=60),
+            timeout=timeout,
         ) as response,
     ):
+        yield response
+
+
+async def send_again(
+    shot: Shot, profile: Profile, url: str, env: dict[str, str], cafile: Path | None
+) -> tuple[int, float]:
+    """Send the request through the proxy once more. Returns the status and milliseconds."""
+    began = time.monotonic()
+    limit = aiohttp.ClientTimeout(total=60)
+    async with repeated(shot, profile, url, env, cafile, timeout=limit) as response:
         async for _ in response.content.iter_chunked(65536):
             pass
         return response.status, (time.monotonic() - began) * 1000
+
+
+def _cafile(proxy: ProxyServer) -> Path | None:
+    if not proxy.profile.listen.https:
+        return None
+    cert = proxy.profile.listen.cert
+    named = Path(cert).expanduser()
+    return named if named.is_file() else proxy.home.certs / f"{cert}.pem"
+
+
+# -- taking it out --------------------------------------------------------------------------
+
+_NOT_CAPTURED = "not captured: turn on “record bodies” in settings"
+
+
+def _can_take(screen: DepthScreen, shot: Shot, which: str) -> bool:
+    side: Side = getattr(shot, which)
+    why = ""
+    if not shot.captured:
+        why = _NOT_CAPTURED
+    elif not side.body:
+        why = f"the {which} body was not kept" if side.size else f"no {which} body"
+    if why:
+        screen.notify(why, severity="warning", markup=False)
+    return not why
+
+
+def _ready(
+    screen: DepthScreen,
+    group: str,
+    side: Side,
+    make: Callable[[Taken], T],
+    then: Callable[[T], object],
+) -> None:
+    """Make something of a body and go on with it: at once if it is small, else from a thread."""
+    screen.workers.cancel_group(screen, group)  # what is asked for last is what counts
+    if len(side.body) <= _QUICK and not (taken := take(side, _QUICK)).over:
+        then(make(taken))
+        return
+
+    async def slowly() -> None:
+        then(await asyncio.to_thread(lambda: make(take(side, _WHOLE_LIMIT))))
+
+    screen.run_worker(slowly(), group=group, exit_on_error=False)
+
+
+def copy_body(screen: DepthScreen, shot: Shot, which: str) -> None:
+    """Copy one side's body: decompressed, else exactly as it was sent."""
+    if not _can_take(screen, shot, which):
+        return
+    side: Side = getattr(shot, which)
+
+    def copy(ready: tuple[str | None, Taken]) -> None:
+        text, taken = ready
+        if text is None:
+            kind = "binary"
+            if taken.packed:
+                kind = f"{clean(taken.packed)[:20]}-compressed, which prehole cannot undo"
+            screen.notify(
+                f"the {which} body is {kind}: s saves it", severity="warning", markup=False
+            )
+            return
+        about = _about(shot, side, taken)
+        screen.prehole.copy(text, f"{which} body", more=about, if_refused="s saves it")
+
+    _ready(screen, "copying", side, lambda taken: (_exact_text(taken), taken), copy)
+
+
+def copy_side(screen: DepthScreen, shot: Shot, which: str) -> None:
+    """Copy the first line, the headers and the body of one side."""
+    if not shot.captured:
+        screen.notify(_NOT_CAPTURED, severity="warning")
+        return
+    side: Side = getattr(shot, which)
+
+    def make(taken: Taken) -> tuple[str, str]:
+        text = _exact_text(taken)
+        more = _about(shot, side, taken) if taken.data else ""
+        if text is None:
+            more = ". The body is binary and left out: s saves it"
+        elif side.size and not taken.data:
+            more = ". The body was not kept"
+        return f"{head_text(shot, which)}\n\n{text or ''}", more
+
+    def copy(ready: tuple[str, str]) -> None:
+        text, more = ready
+        what = f"{which} headers and body"
+        screen.prehole.copy(text, what, more=more, if_refused="s saves the body")
+
+    _ready(screen, "copying", side, make, copy)
+
+
+def _exact_text(taken: Taken) -> str | None:
+    """The body as text with nothing dropped, unless it was cut part way through a character."""
+    if taken.packed:
+        return None
+    if taken.cut:
+        return as_text(taken.data)
+    try:
+        text = taken.data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return None if "\x00" in text else text
+
+
+def _about(shot: Shot, side: Side, taken: Taken) -> str:
+    """What a notice adds about the body taken."""
+    out = f", {style.human_bytes(len(taken.data))}"
+    if missing := kept_words(side, taken):
+        out = f" ({missing})"
+    if side.masked:
+        out += ", credentials masked"
+    if shot.running:
+        out += ", so far: it is still running"
+    return out
+
+
+def save_body(screen: DepthScreen, shot: Shot, slug: str, which: str) -> None:
+    """Ask where to save one side's body, and save it."""
+    side: Side = getattr(shot, which)
+    if not (side.size and shot.captured) and not _can_take(screen, shot, which):
+        return
+
+    def ask(taken: Taken) -> None:
+        missing = kept_words(side, taken)
+        again = _ask_again(screen, shot, slug) if which == "response" and missing else None
+        if not taken.data and again is None:
+            _can_take(screen, shot, which)
+            return
+        warnings = [missing] if missing else []
+        if shot.running:
+            warnings = ["still running: this saves what there is so far"]
+        name = suggested_name(shot.target, side.header("content-type"), which)
+        if taken.packed:
+            coding = clean(taken.packed)[:20]
+            warnings.append(f"still {coding}-compressed, which prehole cannot undo")
+            name += _PACKED.get(taken.packed, "")
+        said = "; ".join(warnings)
+        dialog = SaveAs(
+            f"{which} body",
+            free_path(default_folder(Path.home()), name),
+            taken.data,
+            warning=said[:1].upper() + said[1:],
+            again=again,
+        )
+
+        def done(saved: str | None) -> None:
+            if saved:
+                # what was fetched again is whole, whatever was kept of the first
+                more = f" ({said})" if said and not dialog.fetched else ""
+                screen.notify(saved + more, timeout=8, markup=False)
+
+        screen.app.push_screen(dialog, done)
+
+    _ready(screen, "saving", side, lambda taken: taken, ask)
+
+
+def _ask_again(screen: DepthScreen, shot: Shot, slug: str) -> Again | None:
+    """How to get the whole of a response again: only for a read, which changes nothing."""
+    proxy = screen.prehole.supervisor.proxies.get(slug)
+    if (
+        shot.running
+        or shot.method not in READ_METHODS
+        or not shot.captured
+        or proxy is None
+        or proxy.state is not ProxyState.RUNNING
+        or _body_to_repeat(shot)[1]
+        or MASK in shot.target
+    ):
+        return None
+    limit = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=60)
+    return lambda: repeated(
+        shot,
+        proxy.profile,
+        proxy.url,
+        proxy.client_env(),
+        _cafile(proxy),
+        timeout=limit,
+        decompress=True,
+    )
 
 
 # -- rules from a request -------------------------------------------------------------------
@@ -531,6 +798,11 @@ def to_allow(policy: Policy, method: str, path: str, headers: dict[str, str]) ->
 
 class Pane(VerticalScroll, can_focus=True):
     """One side of the exchange."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("left", "screen.side('request')", "the request", show=False),
+        Binding("right", "screen.side('response')", "the response", show=False),
+    ]
 
     def __init__(self, title: str, *, id: str) -> None:
         super().__init__(id=id)
@@ -587,6 +859,9 @@ class Request(DepthScreen):
     """
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("y", "copy_curl", "copy as curl"),
+        Binding("c", "copy_body", "copy the body"),
+        Binding("C", "copy_all", "copy headers and body"),
+        Binding("s", "save", "save the body to a file"),
         Binding("a", "allow", "allow calls like this"),
         Binding("x", "refuse", "refuse calls like this"),
         Binding("p", "again", "send it again"),
@@ -596,9 +871,11 @@ class Request(DepthScreen):
     ]
     KEYS = [
         ("y", "curl"),
+        ("c", "copy"),
+        ("s", "save"),
         ("a", "allow"),
         ("x", "refuse"),
-        ("p", "send again"),
+        ("p", "resend"),
         ("b", "bytes"),
         ("escape", "up"),
     ]
@@ -627,6 +904,7 @@ class Request(DepthScreen):
 
     def on_resize(self, event: events.Resize) -> None:
         self.set_class(event.size.width < 100, "narrow")
+        self.refresh_keys()  # more fit when it is wide
 
     def traffic(self, events: list[Event]) -> None:
         if self.is_mounted and any(e.exchange is self.source for e in events if e.exchange):
@@ -636,7 +914,7 @@ class Request(DepthScreen):
     def fill(self) -> None:
         shot = self.shot
         self.query_one("#head", Static).update(self._summary())
-        missing = "" if shot.captured else "not captured: turn on “record bodies” in settings"
+        missing = "" if shot.captured else _NOT_CAPTURED
         self.query_one("#request", Pane).fill(shot.request, missing)
         note = missing
         if shot.running and not shot.response.headers:
@@ -699,6 +977,27 @@ class Request(DepthScreen):
             return
         command = curl_command(self.shot, proxy.profile, proxy.url, current())
         self.prehole.copy(command, "curl command")
+
+    def keys_now(self) -> Keys:
+        # no room for space in 80 columns, where `?` still lists it
+        return super().keys_now() if self.app.size.width >= 100 else self._keys_of_focus()
+
+    @property
+    def _side(self) -> str:
+        """The side whose pane has the focus."""
+        return "request" if self.focused and self.focused.id == "request" else "response"
+
+    def action_side(self, which: str) -> None:
+        self.query_one(f"#{which}", Pane).focus()
+
+    def action_copy_body(self) -> None:
+        copy_body(self, self.shot, self._side)
+
+    def action_copy_all(self) -> None:
+        copy_side(self, self.shot, self._side)
+
+    def action_save(self) -> None:
+        save_body(self, self.shot, self.slug, self._side)
 
     def action_bytes(self) -> None:
         self.app.push_screen(Bytes(self.shot, self.slug))
@@ -792,14 +1091,9 @@ class Request(DepthScreen):
         proxy = self.prehole.supervisor.proxies.get(self.slug)
         if proxy is None:
             return
-        cafile = None
-        if proxy.profile.listen.https:
-            cert = proxy.profile.listen.cert
-            named = Path(cert).expanduser()
-            cafile = named if named.is_file() else proxy.home.certs / f"{cert}.pem"
         try:
             status, took = await send_again(
-                self.shot, proxy.profile, proxy.url, proxy.client_env(), cafile
+                self.shot, proxy.profile, proxy.url, proxy.client_env(), _cafile(proxy)
             )
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError) as error:
             why = str(error) if isinstance(error, ValueError) else type(error).__name__
@@ -822,6 +1116,8 @@ class Hex(ScrollView, can_focus=True):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("up,k", "scroll_up", "up", show=False),
         Binding("down,j", "scroll_down", "down", show=False),
+        Binding("left", "screen.side('request')", "the request", show=False),
+        Binding("right", "screen.side('response')", "the response", show=False),
     ]
 
     def __init__(self) -> None:
@@ -886,11 +1182,14 @@ class Bytes(DepthScreen):
     Bytes #bedrock {{ height: 1; text-align: center; color: {style.MUTED}; }}
     """
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("s", "swap", "the other side"),
+        Binding("c", "copy_body", "copy the body"),
+        Binding("C", "copy_all", "copy headers and body"),
+        Binding("s", "save", "save the body to a file"),
+        Binding("tab", "swap", "the other side"),
         Binding("space", "open_shut", "open or shut the proxy"),
         Binding("escape,b", "climb", "climb up"),
     ]
-    KEYS = [("s", "request / response"), ("escape", "climb up")]
+    KEYS = [("c", "copy"), ("s", "save"), ("←→", "request / response"), ("escape", "up")]
 
     def __init__(self, shot: Shot, slug: str) -> None:
         super().__init__()
@@ -914,14 +1213,30 @@ class Bytes(DepthScreen):
 
     def _fill(self) -> None:
         side: Side = getattr(self.shot, self.side)
-        data = decoded(side)
+        taken = take(side, _DECODED_LIMIT)
+        data = taken.data
         title = f"{self.side} body · {style.human_bytes(len(data))}"
-        if side.header("content-encoding") and data is not side.body:
+        if taken.unpacked:
             title += " after decompression"
-        if side.truncated:
+        if taken.over:
+            title += ", the first part"
+        elif side.truncated:
             title += f" (the first part of {style.human_bytes(side.size)})"
         self.query_one(Hex).set_data(data, title)
 
     def action_swap(self) -> None:
-        self.side = "request" if self.side == "response" else "response"
-        self._fill()
+        self.action_side("request" if self.side == "response" else "response")
+
+    def action_side(self, which: str) -> None:
+        if which != self.side:
+            self.side = which
+            self._fill()
+
+    def action_copy_body(self) -> None:
+        copy_body(self, self.shot, self.side)
+
+    def action_copy_all(self) -> None:
+        copy_side(self, self.shot, self.side)
+
+    def action_save(self) -> None:
+        save_body(self, self.shot, self.slug, self.side)

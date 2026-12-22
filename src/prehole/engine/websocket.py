@@ -268,10 +268,9 @@ class WebsocketRelay:
         body = ex.request_body if from_client else ex.response_body
         shown = data if isinstance(data, str) else data.decode("utf-8", "surrogateescape")
         shown = mask_text(shown, self.tracked.secrets).encode("utf-8", "surrogateescape")
-        room = body.limit - len(body.data)
         body.size += len(raw)
-        if room > 0:
-            body.data += (shown + b"\n")[:room]
+        if not body.cut:
+            body.keep(shown + b"\n")
         if from_client:
             ex.messages_in += 1
         else:

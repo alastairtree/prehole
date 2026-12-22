@@ -26,9 +26,12 @@ client ──> listener ──> host check ──> local auth ──> policy ─
 | `engine/server.py` | `ProxyServer`: one profile's listener and forwarding |
 | `engine/supervisor.py` | All proxies: start, stop, enable, disable, live reload of changed files |
 | `engine/stats.py` | Counters and rates for one proxy |
-| `engine/events.py` | `Exchange`, `Event`, `Bus` |
+| `engine/events.py` | `Exchange`, `Event`, `Bus`, `Body` |
+| `engine/budget.py` | The memory that captured bodies share |
 | `auth/base.py` | The `Authenticator` protocol the engine signs requests with |
 | `auth/oauth.py`, `auth/login.py`, `auth/discovery.py` | Token lifecycle, browser sign-in, finding out how a backend wants to be signed in to |
+| `clipboard.py` | The system's own clipboard, where it can be reached |
+| `save.py` | Safe file names, and writing a file whole or not at all |
 | `tls.py` | Client TLS contexts (system trust store), local certificates |
 | `via.py` | Reading and checking `tunnel.via` and `tunnel.jump` |
 | `tunnel/pool.py` | `TunnelPool`: one tunnel per destination, shared and reference counted; `Lease` |
@@ -173,9 +176,17 @@ The supervisor polls the modification times of profiles and secrets once a secon
 Captured headers have credentials masked (`Authorization: Basic ••••`, cookies, any header a
 secret went into, common API key headers, and query parameters such as `access_token`, `api_key`,
 `token`, `key`, `signature`). The bus never carries a credential, so nothing downstream can leak
-one. Bodies are captured as sent, up to 64 KB for the UI, or up to `logging.max_mb / 4` when
-`logging.bodies` is on. A compressed body is captured decoded. Once the logs have an exchange,
-its bodies in the history are cut to 64 KB, and a proxy's history holds at most 32 MB of them.
+one. A compressed body is captured decoded when there are credentials to mask.
+
+In memory, up to 8 MB of each body is kept, for reading, copying and saving (`engine/budget.py`).
+The first 64 KB of each is its own. What is beyond comes out of one budget of 64 MB for all proxies,
+running and finished exchanges alike: when it is spent, the oldest finished bodies are cut back to
+64 KB, and after that a body stops growing. What is kept is always the start of the body, and
+`Body.cut` says that the rest is gone, and
+`Body.broken` that it never came. A body gives its share back when it is cut or collected. A
+proxy's history also holds at most 32 MB of first parts, and 1000 exchanges. With `logging.bodies`
+on, each body has `logging.max_mb / 4` for the log whatever the budget says, and the log writer gets
+exactly that much. Nothing is written to disk that a person did not ask for.
 
 ## Tunnels
 

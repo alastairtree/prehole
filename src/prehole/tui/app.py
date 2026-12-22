@@ -25,6 +25,7 @@ from textual.theme import Theme
 from textual.widgets import Input, TextArea
 
 from prehole import DOCS_URL, style
+from prehole.clipboard import SystemClipboard
 from prehole.engine.events import Event, EventKind
 from prehole.engine.supervisor import Supervisor
 from prehole.store import Store
@@ -115,6 +116,8 @@ class PreholeApp(App[None]):
     """Navigation (`dig`, `new_proxy`, ...) imports screens lazily, so the first frame is quick."""
 
     TITLE = "prehole"
+    OSC_MODEST = 100_000  # bytes a terminal can be trusted to copy when asked
+    OSC_MOST = 10_000_000  # and more than this would only choke it
     CSS_PATH = "prehole.tcss"
     ENABLE_COMMAND_PALETTE = True
     COMMANDS = {ProxyCommands}
@@ -141,6 +144,10 @@ class PreholeApp(App[None]):
         self._climbing = False
         self.typed_at = 0.0  # when a field was last typed in, and not yet left with enter or tab
         self.asker = Asker(self)
+        # None until the app runs on a real terminal: a headless one leaves the clipboard alone
+        self.system_clipboard: SystemClipboard | None = None
+        self._copying = asyncio.Lock()
+        self._copies = 0
         self.register_theme(THEME)
 
     def get_line_filters(self) -> Sequence[LineFilter]:
@@ -155,6 +162,8 @@ class PreholeApp(App[None]):
 
     async def on_mount(self) -> None:
         self.theme = "prehole"
+        if not self.is_headless:
+            self.system_clipboard = SystemClipboard()
         self.supervisor.bus.subscribe(self._waiting.append)
         self.supervisor.tunnels.asker = self.asker  # before any tunnel starts
         await self.supervisor.start()
@@ -195,6 +204,8 @@ class PreholeApp(App[None]):
     async def on_unmount(self) -> None:
         gc.enable()
         gc.unfreeze()
+        if self.system_clipboard is not None:
+            self.system_clipboard.close()
         await self.supervisor.close()
 
     # -- leaving --------------------------------------------------------------------------------
@@ -261,10 +272,64 @@ class PreholeApp(App[None]):
 
     # -- shared by all screens ------------------------------------------------------------------
 
-    def copy(self, text: str, what: str) -> None:
-        """Copy to the clipboard and say so. `what` is e.g. "connection settings"."""
-        self.copy_to_clipboard(text)
-        self.notify(f"{clean(what)} copied", timeout=2, markup=False)
+    def copy_to_clipboard(self, text: str, told: Callable[[bool], None] | None = None) -> None:
+        """Copy by the system's own clipboard, else by asking the terminal.
+
+        `told` hears which: True when the system's clipboard took it.
+        """
+        self._clipboard = text  # at once, whatever becomes of the rest
+        self._copies += 1
+        system = self.system_clipboard
+        if system is None or not system.reachable:
+            self._ask_the_terminal(text)
+            if told:
+                told(False)
+            return
+        self.run_worker(
+            self._copy_out(system, text, self._copies, told), group="copy", exit_on_error=False
+        )
+
+    async def _copy_out(
+        self,
+        system: SystemClipboard,
+        text: str,
+        turn: int,
+        told: Callable[[bool], None] | None,
+    ) -> None:
+        async with self._copying:  # in turn, so that a later copy ends up on top
+            if turn != self._copies:
+                return
+            took = await asyncio.to_thread(system.put, text)
+        if turn != self._copies:
+            return
+        if not took:
+            self._ask_the_terminal(text)
+        if told:
+            told(took)
+
+    def _ask_the_terminal(self, text: str) -> None:
+        if len(text) <= self.OSC_MOST:
+            super().copy_to_clipboard(text)
+
+    def copy(self, text: str, what: str, *, more: str = "", if_refused: str = "") -> None:
+        """Copy to the clipboard and say so. `what` is e.g. "connection settings".
+
+        `more` follows what is said; `if_refused` is what else to do should the terminal not take
+        something large.
+        """
+        large = len(text.encode("utf-8", "replace")) > self.OSC_MODEST
+
+        def told(system: bool) -> None:
+            said = f"{clean(what)} copied{more}"
+            if not system and len(text) > self.OSC_MOST:
+                said = f"not copied: {clean(what)} is more than a terminal can take"
+                said += f". {if_refused}" if if_refused else ""
+            elif not system and large:
+                said = f"{clean(what)} handed to the terminal, which may refuse that much{more}"
+                said += f". {if_refused}" if if_refused else ""
+            self.notify(said, timeout=6 if more or (large and not system) else 2, markup=False)
+
+        self.copy_to_clipboard(text, told)
 
     def found(self, key: str) -> None:
         """The person used a feature the exploration guide has a find for."""

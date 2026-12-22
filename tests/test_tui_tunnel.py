@@ -94,6 +94,7 @@ def asking(app, kind: str = "") -> bool:
         isinstance(screen, Ask)
         and screen.is_mounted
         and bool(screen.query("Button, Input"))
+        and screen.focused is not None  # the last thing it does when it opens
         and (not kind or screen.question.kind == kind)
     )
 

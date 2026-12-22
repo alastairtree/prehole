@@ -147,8 +147,14 @@ it is stuck, "try again".
 body pretty printed and highlighted (JSON), timing. Keys: `y` copy as curl (through the proxy,
 credentials as variables), `a` allow calls like this, `x` refuse calls like this (both show the
 rule they are about to add), `p` again: send it again (asks first unless it is a read), `b` bytes.
+`left`/`right` move the focus between the panes (the response has it at first), and `c` copies the
+body of that side, `C` its first line, headers and body, `s` saves its body (`tui/takeout.py`). The
+key bar leaves out `space` here, for room in 80 columns. A body that was cut says so on the screen,
+in the notice and in the dialog, which for a read with a cut response also offers to send it again
+and save all of it.
 
-**Bytes**: hex view of the body. The bottom. "Bedrock. It's just bytes from here."
+**Bytes**: hex view of the body. The bottom. "Bedrock. It's just bytes from here." `left`/`right`
+(or `tab`) change side; `c`, `C` and `s` as above, for the side shown.
 
 **Sign-in dialog**: opens the browser, shows the address (`c` copies) and a field to paste the
 callback address when the browser is on another machine. Where no browser can be opened the
@@ -169,6 +175,9 @@ Slow imports that the first frame does not need belong inside the function that 
 
 ## Rules for code
 
+- Every copy goes through `PreholeApp.copy_to_clipboard`: the system's clipboard first
+  (`prehole.clipboard`), in a thread, else OSC 52. A notice says "copied" only of what was taken, or
+  is small enough for a terminal to take. A headless app never touches the real clipboard.
 - The UI never touches sockets or files itself: `Supervisor`, `Store`, `logs.reader`, `LoginFlow`.
 - `tui/app.py` owns the supervisor and forwards bus events to the active screen, coalesced to at
   most 15 refreshes a second. A flood of requests must not make the UI lag or the proxies slow:

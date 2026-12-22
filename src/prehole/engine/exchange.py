@@ -10,6 +10,7 @@ from multidict import CIMultiDict, CIMultiDictProxy
 
 from ..profile import Profile
 from ..secrets import Secrets
+from .budget import HEAD
 from .events import Body, Event, EventKind, Exchange, Verdict
 from .headers import capture, mask_text
 from .policy import PolicyEngine
@@ -64,6 +65,7 @@ class Capture:
             return False
         self._decoder = Decoder.for_encoding(encoding)
         self._blind = self._decoder is None
+        self.body.decoded = not self._blind
         return not self._blind
 
     def feed(self, chunk: bytes) -> None:
@@ -72,33 +74,34 @@ class Capture:
             return
         self.body.size += len(chunk)
         if self._blind:
+            self.body.cut = True
+        if self.body.cut:  # enough: do not decompress or mask for nothing
             return
         if self._decoder is None:
-            self._keep(self._stream.feed(chunk))
+            self.body.keep(self._stream.feed(chunk))
             return
         try:
             for piece in self._decoder.pieces(chunk):
-                if len(self.body.data) >= self.body.limit:
-                    self._blind = True  # enough: do not decompress the rest for nothing
+                self.body.keep(self._stream.feed(piece))
+                if self.body.cut:
                     return
-                self._keep(self._stream.feed(piece))
         except ValueError:
             self._blind = True
+            self.body.cut = True
 
     def flush(self) -> None:
-        if self._stream is not None:
-            self._keep(self._stream.flush())
-
-    def _keep(self, data: bytes) -> None:
-        room = self.body.limit - len(self.body.data)
-        if room > 0:
-            self.body.data += data[:room]
+        if self._stream is not None and not self.body.cut:
+            self.body.keep(self._stream.flush())
 
 
 class Retention:
-    """Bounds the memory that the bodies of finished exchanges hold."""
+    """Bounds the memory that the bodies of one proxy's finished exchanges hold.
 
-    def __init__(self, each: int = 64 * 1024, total: int = 32 * 1024 * 1024, count: int = 1000):
+    The first `each` bytes of a body count here; what is beyond counts against the body's budget,
+    which all proxies share, and is cut there when room is wanted.
+    """
+
+    def __init__(self, each: int = HEAD, total: int = 32 * 1024 * 1024, count: int = 1000):
         self._each = each
         self._total = total
         self._count = count
@@ -109,17 +112,19 @@ class Retention:
         """Call once the logs have had the exchange: they hold on to the whole bodies."""
         bodies = (exchange.request_body, exchange.response_body)
         for body in bodies:
-            if len(body.data) > self._each:
-                body.data = body.data[: self._each]  # a new one: never cut in place
-        size = sum(len(body.data) for body in bodies)
+            if body.budget is None:
+                body.cut_to(self._each)
+            else:
+                body.budget.settle(body)
+        size = sum(min(len(body.data), self._each) for body in bodies)
         if not size:
             return
         self._kept.append((exchange, size))
         self.held += size
         while self.held > self._total or len(self._kept) > self._count:
             oldest, size = self._kept.popleft()
-            oldest.request_body.data = bytearray()
-            oldest.response_body.data = bytearray()
+            oldest.request_body.cut_to(0)
+            oldest.response_body.cut_to(0)
             self.held -= size
 
 

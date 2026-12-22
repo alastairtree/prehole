@@ -176,7 +176,7 @@ The **logs** group.
 | Key | Default | In the UI | |
 | --- | --- | --- | --- |
 | `access`{ #logging-access } | `true` | request log | One line per request, in the combined log format |
-| `bodies`{ #logging-bodies } | `false` | record bodies | Whole requests and responses, as a HAR file |
+| `bodies`{ #logging-bodies } | `false` | record bodies | Requests and responses with their bodies, as a HAR file. Of each body, up to a quarter of `max_mb` |
 | `max_mb`{ #logging-max-mb } | `20` | size limit | Megabytes per file. A file that would grow past it drops its oldest half |
 | `keep_days`{ #logging-keep-days } | `14` | keep for | Days. Older files are deleted |
 
