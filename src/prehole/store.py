@@ -51,7 +51,7 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 # An imported profile may set a variable a recipe uses, or one that plainly says where or who.
 _RECIPE_ENV = frozenset(
-    name for recipe in RECIPES.values() for name in recipe.build("https://x").client.env
+    name for recipe in RECIPES.values() for name in (*recipe.env, *recipe.exec_env)
 )
 _PLAIN_ENV_RE = re.compile(
     r"[A-Z][A-Z0-9_]*_(URL|URI|HOST|PORT|ENDPOINT|BASE|KEY|TOKEN|USER|USERNAME|PASSWORD|STRING)"
@@ -138,8 +138,8 @@ def import_warnings(profile: Profile) -> list[str]:
             warnings.append(
                 f"It sends your environment variable {name} to {backend.hostname} on each request."
             )
-    if profile.client.env:
-        names = ", ".join(sorted(profile.client.env))
+    if profile.client.env or profile.client.exec_env:
+        names = ", ".join(sorted({*profile.client.env, *profile.client.exec_env}))
         warnings.append(f"It sets these environment variables for your tools: {names}.")
     for name, reason in sorted(profile.dropped_env.items()):
         shown = _CONTROL_RE.sub(" ", name)
@@ -584,8 +584,11 @@ class Store:
         profile = _validate(data, "The imported profile")
         if profile.oauth:
             _check_oauth_hosts(profile.oauth)
-        env = profile.client.env
-        refused = {key: why for key, value in env.items() if (why := _env_refusal(key, value))}
-        profile.client.env = {key: value for key, value in env.items() if key not in refused}
+        refused: dict[str, str] = {}
+        for table in ("env", "exec_env"):
+            env = getattr(profile.client, table)
+            bad = {key: why for key, value in env.items() if (why := _env_refusal(key, value))}
+            setattr(profile.client, table, {k: v for k, v in env.items() if k not in bad})
+            refused.update(bad)
         profile._dropped_env = refused
         return profile

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from typing import cast
 
@@ -16,11 +17,15 @@ from prehole.auth.login import login
 from prehole.engine.events import Exchange
 from prehole.paths import Home
 from prehole.profile import Headers, LocalAuth, OAuth, Policy, Profile
+from prehole.recipes import RECIPES
+from prehole.shell import Shell
 from prehole.store import Store
 from prehole.tui.app import PreholeApp
 from prehole.tui.base import KeyBar
-from prehole.tui.connect import HIDDEN, ConnectTab
+from prehole.tui.card import ProxyCard
+from prehole.tui.connect import HIDDEN, ConnectTab, Snippet
 from prehole.tui.dig import Dig
+from prehole.tui.prefs import keep_shell, shell_of
 from prehole.tui.request import Request
 from prehole.tui.settings import Field, SettingsTab
 from prehole.tui.signin_tab import SignInTab
@@ -184,14 +189,15 @@ async def test_tabs_and_connect(store, backend):
         await pilot.press("2")
         await until(pilot, lambda: isinstance(screen.focused, ConnectTab))
         password = app.supervisor.proxies[slug].secrets.local_password
-        assert HIDDEN in text_of(app, "#env") and password not in text_of(app, "#env")
+        assert HIDDEN in text_of(app, "#vars") and password not in text_of(app, "#vars")
         await pilot.press("v")
-        assert password in text_of(app, "#env").replace("\n", "")
+        assert password in text_of(app, "#vars").replace("\n", "")
         await pilot.press("c")
         assert password in app.clipboard
         await pilot.press("g", "tab", "enter")
         await until(pilot, lambda: app.supervisor.proxies[slug].secrets.local_password != password)
-        assert screen.query_one(KeyBar).keys[0] == ("c", "copy env")
+        assert screen.query_one(KeyBar).keys[0] == ("c", "copy")
+        assert len(screen.query_one(KeyBar).keys) == 7
 
 
 async def test_rules_save_and_try(store, backend):
@@ -290,3 +296,113 @@ async def test_sign_in_tab_shows_refreshes_and_signs_out(store):
             await until(pilot, lambda: store.secrets(slug).token is None)
             await until(pilot, lambda: "sign-in needed" in text_of(app, "#card"))
             assert screen.query_one(TabbedContent).active == "signin"
+
+
+def box(app: PreholeApp, name: str) -> Snippet:
+    return app.screen.query_one(f"#{name}", Snippet)
+
+
+def github(store: Store, url: str) -> str:
+    profile = RECIPES["github"].build(url)
+    profile.name = "gh"
+    slug = store.create(profile, assign_port=False)
+    store.update_secrets(slug, lambda s: s.values.update(token="REAL"))
+    return slug
+
+
+async def test_connect_shows_the_tool_or_curl_for_the_chosen_shell(store, backend, monkeypatch):
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    slug = github(store, backend)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await dug(app, pilot, slug, "connect")
+        key = app.supervisor.proxies[slug].secrets.local_key
+        url = app.supervisor.proxies[slug].url
+        shown = text_of(app, "#vars")
+        assert "GITHUB_API_URL" in shown and "PREHOLE_" not in shown and key not in shown
+        assert "gh CLI variables, from the GitHub recipe" in box(app, "vars").border_title
+        assert 'eval "$(prehole env gh)"' in text_of(app, "#set")
+        assert 'gh api "$GITHUB_API_URL/user"' in text_of(app, "#run")
+        assert "prehole exec gh -- gh repo view cli/cli" in text_of(app, "#exec")
+        assert app.screen.query_one(ConnectTab).max_scroll_y == 0
+
+        await pilot.press("c")
+        assert f"export GITHUB_TOKEN={key}\n" in app.clipboard
+        for press, wanted in (("s", "eval "), ("r", "gh api"), ("e", "prehole exec")):
+            await pilot.press(press)
+            assert app.clipboard.startswith(wanted)
+
+        await pilot.press("t")
+        shown = text_of(app, "#vars")
+        assert "PREHOLE_KEY" in shown and "GITHUB" not in shown
+        assert "general prehole variables" in box(app, "vars").border_title
+        assert 'curl -H "Authorization: $PREHOLE_KEY" "$PREHOLE_URL/"' in text_of(app, "#run")
+
+        await pilot.press("o")  # bash, then fish
+        assert f"set -gx PREHOLE_URL {url};" in text_of(app, "#vars")
+        assert "prehole env gh --shell fish | source" in text_of(app, "#set")
+        await pilot.press("o")
+        assert f'PREHOLE_URL="{url}"' in text_of(app, "#vars")
+        assert not any(box(app, name).display for name in ("set", "run", "exec"))
+        before = app.clipboard
+        await pilot.press("r")
+        assert app.clipboard == before
+
+        # a click does what the keys do
+        await pilot.click(".shell")  # the first of them: PowerShell
+        await until(pilot, lambda: "$env:PREHOLE_URL" in text_of(app, "#vars"))
+        await pilot.click(".view")
+        await until(pilot, lambda: "$env:GITHUB_API_URL" in text_of(app, "#vars"))
+        await pilot.click("#exec")
+        await until(pilot, lambda: app.clipboard.startswith("prehole exec gh -- gh repo"))
+        await pilot.click("#to-settings")
+        await until(pilot, lambda: app.screen.query_one(TabbedContent).active == "settings")
+
+    kept = store.home.root / "ui.json"
+    assert shell_of(store.home) is Shell.powershell
+    if os.name == "posix":
+        assert kept.stat().st_mode & 0o777 == 0o600
+    kept.write_text("{broken")
+    assert shell_of(store.home) is Shell.bash
+
+
+async def test_the_surface_copies_what_the_connect_tab_shows(store, backend):
+    slug = github(store, backend)
+    keep_shell(store.home, Shell.fish)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.focused, ProxyCard))
+        await pilot.press("c")
+        assert "set -gx GITHUB_API_URL " in app.clipboard and "PREHOLE" not in app.clipboard
+        assert slug
+
+
+async def test_a_recipe_without_a_tool_has_no_chooser(store, backend):
+    slug = add(
+        store, backend, local_auth=LocalAuth(mode="basic"), client={"env": {"MINE_URL": "{url}"}}
+    )
+    app = PreholeApp(store)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await dug(app, pilot, slug, "connect")
+        assert not app.screen.query_one("#view-chooser").display
+        shown = text_of(app, "#vars")
+        assert "MINE_URL" in shown and "PREHOLE_PASSWORD" in shown
+        assert "this profile's own" in box(app, "vars").border_title
+        assert "a username and password" in text_of(app, "#who")
+        await pilot.press("t")
+        assert "curl" in text_of(app, "#run")
+
+
+async def test_the_rules_tab_says_a_graphql_request_depends(store, backend):
+    slug = github(store, backend)
+    store.update(slug, lambda p: setattr(p.policy, "read_only", True) or p)
+    app = PreholeApp(store)
+    async with app.run_test(size=(120, 36)) as pilot:
+        screen = await dug(app, pilot, slug, "rules")
+        assert not screen.query_one("#read_only_allow").has_class("-bad")
+        screen.query_one("#try", Input).value = "POST /graphql"
+        await pilot.pause()
+        assert "only if it is a GraphQL query" in text_of(app, "#verdict")
+        screen.query_one("#read_only_allow", TextArea).text = "GRAPHQL /graphql\nGRAPHQL /v2"
+        await pilot.press("ctrl+s")
+        await until(pilot, lambda: len(store.load(slug).policy.read_only_allow) == 2)

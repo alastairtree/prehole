@@ -36,11 +36,11 @@ def rules_in(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
-def problem_in(rules: list[str]) -> str:
+def problem_in(rules: list[str], *, graphql: bool = False) -> str:
     """Why these rules cannot be used, or nothing."""
     for rule in rules:
         try:
-            Rule.parse(rule)
+            Rule.parse(rule, graphql=graphql)
         except ValueError as error:
             return str(error)
     return ""
@@ -63,6 +63,9 @@ def verdict(policy: Policy, line: str) -> Text:
     except BadPath as error:
         return Text(f"✕ refused: {error}", style.ROSE)
     what = Text(f"{method} {clean(path)}", style.TEXT)
+    if decision.graphql and "?" not in rest[0]:
+        head = Text.assemble(("? depends   ", f"bold {style.GOLD}"), what)
+        return head.append("   only if it is a GraphQL query", style.MUTED)
     if decision.allowed:
         out = Text.assemble(("✓ goes through   ", f"bold {style.TEAL}"), what)
         if decision.rule:
@@ -189,7 +192,11 @@ class RulesTab(Vertical):
         """Say under a box what is wrong with it, or else its hint."""
         box = self.query_one(f"#{name}", TextArea)
         hint = next(hint for key, _, hint in LISTS if key == name)
-        problem = problem_in(rules_in(box.text)) if box.has_class("-bad") else ""
+        problem = (
+            problem_in(rules_in(box.text), graphql=name == "read_only_allow")
+            if box.has_class("-bad")
+            else ""
+        )
         note = clean(problem) if problem else hint
         colour = style.ROSE if problem else style.MUTED
         if not problem and self._conflict(name):
@@ -213,7 +220,9 @@ class RulesTab(Vertical):
         lists = {}
         for name, _, _ in LISTS:
             lines = rules_in(self.query_one(f"#{name}", TextArea).text)
-            lists[name] = [line for line in lines if not problem_in([line])]
+            lists[name] = [
+                line for line in lines if not problem_in([line], graphql=name == "read_only_allow")
+            ]
         return Policy(read_only=self.query_one(Toggle).value, **lists)
 
     def _try(self) -> None:
@@ -226,8 +235,9 @@ class RulesTab(Vertical):
         for name, _, _ in LISTS:
             box = self.query_one(f"#{name}", TextArea)
             rules = rules_in(box.text)
-            box.set_class(bool(problem_in(rules)), "-bad")
-            if self._dirty(name) and not problem_in(rules):
+            problem = problem_in(rules, graphql=name == "read_only_allow")
+            box.set_class(bool(problem), "-bad")
+            if self._dirty(name) and not problem:
                 changes[name] = rules
         wrote, held = False, False
 
@@ -270,7 +280,10 @@ class RulesTab(Vertical):
                 continue
             if self._conflict(name):
                 why = "was changed elsewhere"
-            elif problem_in(rules_in(self.query_one(f"#{name}", TextArea).text)):
+            elif problem_in(
+                rules_in(self.query_one(f"#{name}", TextArea).text),
+                graphql=name == "read_only_allow",
+            ):
                 why = "has a rule that cannot be read"
             else:
                 why = "could not be written"

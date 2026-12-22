@@ -16,6 +16,8 @@ _METHOD_NAMES = (
     "REPORT PROPFIND PROPPATCH MKCOL COPY MOVE LOCK UNLOCK"
 )
 METHODS = frozenset(_METHOD_NAMES.split())
+# not a method: in read_only_allow, a POST whose body holds only GraphQL queries
+GRAPHQL = "GRAPHQL"
 OVERRIDE_HEADERS = frozenset({"x-http-method-override", "x-method-override", "x-http-method"})
 # some frameworks route by these instead of the path that was checked
 PATH_HEADERS = frozenset({"x-original-url", "x-rewrite-url"})
@@ -161,8 +163,11 @@ class Rule:
             self._glob_ci = _Glob(_normalise(pattern).casefold())
 
     @classmethod
-    def parse(cls, text: str) -> Rule:
-        """Parse a rule, raising ValueError when it could not work as written."""
+    def parse(cls, text: str, *, graphql: bool = False) -> Rule:
+        """Parse a rule, raising ValueError when it could not work as written.
+
+        `graphql` says the rule is for read_only_allow, the one list that takes GRAPHQL.
+        """
         stripped = text.strip()
         if len(stripped) > MAX_PATTERN:
             raise ValueError(f"rule is longer than {MAX_PATTERN} characters")
@@ -175,7 +180,12 @@ class Rule:
                     f'rule {text!r}: expected "[METHOD[,METHOD]] /path", e.g. "DELETE /api/**"'
                 )
             methods = frozenset(name.strip().upper() for name in match[1].split(","))
-            if unknown := methods - METHODS:
+            if GRAPHQL in methods:
+                if not graphql:
+                    raise ValueError(f"rule {text!r}: GRAPHQL works only in read_only_allow")
+                if len(methods) > 1:
+                    raise ValueError(f"rule {text!r}: GRAPHQL cannot share a rule with methods")
+            elif unknown := methods - METHODS:
                 raise ValueError(f"rule {text!r}: unknown method {', '.join(sorted(unknown))}")
             pattern = match[2].strip()
         if not pattern.startswith(("/", "*", "re:")):
@@ -217,6 +227,8 @@ class Decision:
     allowed: bool
     reason: str = ""
     rule: str = ""
+    # refused, unless the body turns out to hold only GraphQL queries (engine/graphql.py)
+    graphql: bool = False
 
 
 class PolicyEngine:
@@ -224,7 +236,7 @@ class PolicyEngine:
 
     def __init__(self, policy: Policy):
         self._read_only = policy.read_only
-        self._read_only_allow = [Rule.parse(text) for text in policy.read_only_allow]
+        self._read_only_allow = [Rule.parse(text, graphql=True) for text in policy.read_only_allow]
         self._allow = [Rule.parse(text) for text in policy.allow]
         self._deny = [Rule.parse(text) for text in policy.deny]
 
@@ -252,17 +264,32 @@ class PolicyEngine:
             if any(rule.matches(m, form, ignore_case=True) for m in methods for form in forms):
                 return Decision(False, "denied by a rule", rule.text)
 
+        if_query = False
         if self._read_only and method not in READ_METHODS:
             listed = next((r for r in self._read_only_allow if r.matches(method, path)), None)
             if listed is None:
-                return Decision(False, f"read-only mode does not allow {method}", "read_only")
+                # only for a path written plainly: nothing a backend could read another way
+                if_query = (
+                    method == "POST"
+                    and raw_path == path
+                    and any(
+                        GRAPHQL in r.methods and r.matches(GRAPHQL, path)
+                        for r in self._read_only_allow
+                    )
+                )
+                if not if_query:
+                    return Decision(False, f"read-only mode does not allow {method}", "read_only")
 
-        if not self._allow:
-            return Decision(True)
-        for rule in self._allow:
-            if rule.matches(method, path):
-                return Decision(True, rule=rule.text)
-        return Decision(False, "no allow rule matches")
+        allowed = Decision(True)
+        if self._allow:
+            rule = next((r for r in self._allow if r.matches(method, path)), None)
+            if rule is None:
+                return Decision(False, "no allow rule matches")
+            allowed = Decision(True, rule=rule.text)
+        if if_query:
+            why = "read-only mode allows only GraphQL queries here"
+            return Decision(False, why, "read_only", graphql=True)
+        return allowed
 
 
 def rule_for(method: str, raw_path: str) -> str:

@@ -66,8 +66,11 @@ and `enter` opens it. Sensible defaults everywhere, so `enter` all the way throu
 - *Traffic*: live table (time, method, path, status, ms, size, note), newest at the bottom, follows
   until you move up; `f` follows again. `/` filters with plain words: `post 5xx refused flow_runs`.
   `h` picks another day from the logs. Header line: per-method counts, statuses, p50/p95.
-- *Connect*: the env lines and a ready `prehole exec`, `c` copies; how to change the credentials
-  (`g` new ones).
+- *Connect*: two choosers, the tool or plain curl (`t`, only for a recipe with a tool) and the
+  shell (`o`: PowerShell, bash / zsh, fish, `.env`; kept in `ui.json`). Then boxes that copy when
+  clicked: that view's variables (`c`), the line that sets them all (`s`), a command to run then
+  (`r`) and one through `prehole exec` (`e`); for `.env` the variables only. Below, what the local
+  credentials are for; `v` shows the password, `g` makes new ones.
 - *Sign-in* (OAuth) or *Credentials* (headers): who, since when, a bar of the token's remaining
   life, when the session must end, `l` sign in, `u` refresh now, `o` sign out.
 - *Rules*: read-only switch, allow and deny lists to edit, and a "try it" line: type

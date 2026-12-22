@@ -117,6 +117,7 @@ def ls(as_json: Json = False) -> None:
 
 def show(name: Name = None, as_json: Json = False) -> None:
     """Everything about one proxy, secrets excepted."""
+    from prehole.recipes import client_templates
     from prehole.store import missing_secrets
 
     store = open_store()
@@ -160,8 +161,11 @@ def show(name: Name = None, as_json: Json = False) -> None:
         rows.append(("tls", "the backend's certificate is NOT checked"))
     bodies = " + full bodies" if profile.logging.bodies else ""
     rows.append(("logs", ("requests" if profile.logging.access else "off") + bodies))
-    if profile.client.env:
-        rows.append(("sets", ", ".join(profile.client.env)))
+    env, exec_env = client_templates(profile)
+    if env:
+        rows.append(("sets", ", ".join(env)))
+    if exec_env:
+        rows.append(("sets in exec", ", ".join(exec_env)))
     if missing:
         rows.append(("missing", f"{', '.join(missing)}  (prehole secret {slug} {missing[0]})"))
     rows.append(("file", str(store.home.profile_file(slug))))

@@ -16,6 +16,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -145,11 +146,11 @@ class Policy(_Model):
 
     @field_validator("read_only_allow", "allow", "deny")
     @classmethod
-    def _rules(cls, value: list[str]) -> list[str]:
+    def _rules(cls, value: list[str], info: ValidationInfo) -> list[str]:
         from prehole.engine.policy import Rule  # here: policy.py imports this module
 
         for text in value:
-            Rule.parse(text)
+            Rule.parse(text, graphql=info.field_name == "read_only_allow")
         return value
 
 
@@ -174,9 +175,14 @@ class Logging(_Model):
 
 
 class Client(_Model):
-    """How tools are pointed here. Values may use {url} {host} {port} {user} {password} {key}."""
+    """How tools are pointed here. Values may use {url} {host} {port} {user} {password} {key}.
+
+    Both are laid over the recipe's variables; an empty value takes one away.
+    """
 
     env: dict[str, str] = Field(default_factory=dict)
+    # only for `prehole exec`: these reach too far for a whole shell, such as HTTP_PROXY
+    exec_env: dict[str, str] = Field(default_factory=dict)
 
 
 class Profile(_Model):
@@ -197,7 +203,7 @@ class Profile(_Model):
 
     model_config = ConfigDict(extra="forbid", validate_assignment=True, populate_by_name=True)
 
-    # client.env entries an import left out; never saved
+    # client.env and client.exec_env entries an import left out; never saved
     _dropped_env: dict[str, str] = PrivateAttr(default_factory=dict)
 
     @property

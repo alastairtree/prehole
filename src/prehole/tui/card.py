@@ -26,6 +26,8 @@ from prehole.engine.events import Event, EventKind, Verdict
 from prehole.engine.server import ProxyServer, ProxyState
 from prehole.profile import Profile
 from prehole.store import Broken, StoreError, missing_secrets, placeholders
+from prehole.tui import prefs
+from prehole.tui.connect import variables
 from prehole.tui.lane import Lane
 from prehole.tui.traffic import clean
 
@@ -261,7 +263,7 @@ def copy_env(app: PreholeApp, slug: str) -> None:
     if not proxy.port:
         app.notify("open it first: it picks its port when it opens", severity="warning")
         return
-    lines = shell.assignments(proxy.client_env(), shell.current())
+    lines = shell.assignments(variables(proxy), prefs.shell_of(app.store.home))
     app.copy("\n".join(lines) + "\n", "connection settings")
 
 

@@ -30,7 +30,12 @@ if TYPE_CHECKING:
     from prehole.profile import Profile
 
 # tables whose keys are the person's own
-_OPEN = {("headers", "set"), ("client", "env"), ("oauth", "extra_params")}
+_OPEN = {
+    ("headers", "set"),
+    ("client", "env"),
+    ("client", "exec_env"),
+    ("oauth", "extra_params"),
+}
 
 
 def _validated(data: dict[str, Any]) -> Profile:
