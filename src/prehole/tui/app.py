@@ -306,7 +306,7 @@ class PreholeApp(App[None]):
                         await self._leave_field(top)
                         problem = await self._unsaved(top)
                     except Exception as error:  # never leave a person unable to climb
-                        problem = str(error) or type(error).__name__
+                        problem = f"it could not be saved: {type(error).__name__}"  # the text may quote it
                     if problem:
                         yes = await self.push_screen_wait(
                             Confirm("leave without saving?", clean(problem), "leave it")
