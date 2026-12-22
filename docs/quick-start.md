@@ -1,0 +1,68 @@
+# Quick start
+
+You need [uv](https://docs.astral.sh/uv/). It brings its own Python.
+
+## 1. Install
+
+```bash
+uv tool install git+https://github.com/alastairtree/prehole
+```
+
+To try it without installing anything: `uvx --from git+https://github.com/alastairtree/prehole prehole`.
+
+## 2. Dig the first hole
+
+```bash
+prehole
+```
+
+The first start walks you through it: what you are connecting to, its address, how it wants to be
+signed in to (prehole usually finds that out itself), and how much a tool may do. ++enter++ all the
+way through is a sensible answer.
+
+Prefer one line? The same thing:
+
+```bash
+prehole add https://api.github.com --recipe github --name github --read-only
+```
+
+It asks for the token without showing it. The token goes in a file only you can read, never in
+your shell history.
+
+## 3. Point a tool at it
+
+```bash
+prehole exec github -- bash -c 'curl -su "$PREHOLE_USER:$PREHOLE_PASSWORD" "$PREHOLE_URL/user"'
+```
+
+`exec` starts the proxy if it is not running, gives the command what it needs in its environment,
+and says afterwards what the command did.
+
+To set up a whole shell instead, leave `prehole` open and run this in another terminal:
+
+```bash
+eval "$(prehole env github)"
+```
+
+## 4. Watch
+
+Back in `prehole`, requests fall into the hole as they happen.
+
+| Key | |
+| --- | --- |
+| ++enter++ | dig in: a proxy, then a request, then its bytes |
+| ++esc++ | climb back up |
+| ++space++ | open or shut a proxy, at once |
+| ++r++ | read-only on or off |
+| ++c++ | copy the connection settings |
+| ++n++ | new proxy |
+| ++question++ | everything else |
+
+Close it whenever you like. Everything is saved, and as long as a sign-in is still valid the next
+start picks up where you left off.
+
+## Next
+
+- [Prefect behind single sign-on](guides/prefect.md)
+- [AI agents and other tools you half trust](guides/ai-agents.md)
+- [Every setting](reference/configuration.md)

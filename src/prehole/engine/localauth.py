@@ -1,0 +1,120 @@
+"""Who may use the local port: the Host and cross-site checks, and the local credentials."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hmac
+import json
+from collections.abc import Mapping
+
+from multidict import CIMultiDictProxy
+
+from ..profile import LocalAuth
+from ..secrets import Secrets
+
+LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
+CHALLENGE = 'Basic realm="prehole"'
+
+
+def _equal(given: str, expected: str) -> bool:
+    # an empty credential in the secrets file must never let anyone in
+    return bool(expected) and hmac.compare_digest(
+        given.encode("utf-8", "surrogateescape"), expected.encode()
+    )
+
+
+def host_name(host: str) -> str:
+    """The name in a Host header, without its port."""
+    if host.startswith("["):
+        name, bracket, port = host.partition("]")
+        name += bracket
+        port = port.removeprefix(":")
+    else:
+        name, _, port = host.partition(":")
+    if port and not port.isdigit():
+        return ""
+    return name.lower()
+
+
+def loopback_host_ok(headers: CIMultiDictProxy[str]) -> bool:
+    """On loopback, a Host that is not a loopback name is a DNS rebinding attempt."""
+    return host_name(headers.get("Host", "")) in LOOPBACK_NAMES
+
+
+def cross_site(headers: CIMultiDictProxy[str], scheme: str, port: int) -> bool:
+    """A browser says that another site's page is making this request."""
+    if headers.get("Sec-Fetch-Site", "").lower() in ("cross-site", "same-site"):
+        return True
+    ours = {f"{scheme}://{headers.get('Host', '')}".lower()}
+    ours.update(f"{scheme}://{name}:{port}" for name in LOOPBACK_NAMES)
+    return any(origin.lower() not in ours for origin in headers.getall("Origin", []))
+
+
+def header_name(auth: LocalAuth) -> str | None:
+    """The header that carries the local credential, which is never forwarded."""
+    if auth.mode == "basic":
+        return "Authorization"
+    return auth.header if auth.mode == "header" else None
+
+
+def has_credential(headers: Mapping[str, str], auth: LocalAuth) -> bool:
+    name = header_name(auth)
+    return name is not None and name in headers
+
+
+def check_headers(headers: CIMultiDictProxy[str], auth: LocalAuth, secrets: Secrets) -> bool:
+    name = header_name(auth)
+    if name is None:
+        return True
+    values = headers.getall(name, [])
+    if len(values) != 1:
+        return False
+    value = values[0].strip()
+    if auth.mode == "header":
+        # some SDKs can only send "Authorization: Bearer <key>"
+        scheme, _, rest = value.partition(" ")
+        bearer = scheme.lower() == "bearer" and _equal(rest.strip(), secrets.local_key)
+        return _equal(value, secrets.local_key) or bearer
+    scheme, _, encoded = value.partition(" ")
+    if scheme.lower() != "basic":
+        return False
+    try:
+        pair = base64.b64decode(encoded.strip(), validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    expected = f"{secrets.local_user}:{secrets.local_password}".encode()
+    return bool(secrets.local_password) and hmac.compare_digest(pair, expected)
+
+
+def _is_local_token(token: object, auth: LocalAuth, secrets: Secrets) -> bool:
+    if not isinstance(token, str):
+        return False
+    pair = f"{secrets.local_user}:{secrets.local_password}"
+    matches = [
+        bool(secrets.local_password) and _equal(token, pair),
+        _equal(token, secrets.local_key),
+    ]
+    if auth.mode == "header":
+        return matches[1]
+    return matches[0] if auth.mode == "basic" else any(matches)
+
+
+def first_message(data: str | bytes, auth: LocalAuth, secrets: Secrets) -> tuple[bool, str | bytes]:
+    """Whether a first websocket message signs the client in, and what to pass on.
+
+    A local credential in it is replaced by null, so the backend never sees it.
+    """
+    try:
+        message = json.loads(data)
+    except (ValueError, RecursionError):
+        return False, data
+    if not isinstance(message, dict) or message.get("type") != "auth":
+        return False, data
+    token = message.get("token")
+    signed_in = _is_local_token(token, auth, secrets)
+    # redact a credential of any mode, even one the current mode would not accept
+    if not (signed_in or _is_local_token(token, LocalAuth(mode="none"), secrets)):
+        return False, data
+    cleaned = json.dumps({**message, "token": None}, separators=(",", ":"))
+    return signed_in, cleaned.encode() if isinstance(data, bytes) else cleaned

@@ -1,0 +1,72 @@
+# Merging a new `version` in pyproject.toml to main releases it: tag, GitHub release, docs site,
+# and PyPI once a trusted publisher is set up there (repository variable PUBLISH_TO_PYPI=true).
+name: Release
+on:
+  push: { branches: [main] }
+  workflow_dispatch:
+
+concurrency: { group: release }
+
+permissions: { contents: read }
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with: { fetch-depth: 0 }
+      - id: v
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then new=false; else new=true; fi
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: version
+    if: needs.version.outputs.new == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  github:
+    needs: [version, ci]
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with: { name: dist, path: dist }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          awk -v v="$VERSION" '$0 ~ "^## " {on = ($2 == v)} on && $0 !~ "^## "' CHANGELOG.md > notes.md
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "v$VERSION" --notes-file notes.md
+
+  docs:
+    needs: [version, ci]
+    runs-on: ubuntu-latest
+    permissions: { contents: read, pages: write, id-token: write }
+    environment: { name: github-pages, url: "${{ steps.deploy.outputs.page_url }}" }
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv run --only-group docs mkdocs build --strict
+      - uses: actions/configure-pages@v6.0.0
+      - uses: actions/upload-pages-artifact@v5.0.1
+        with: { path: site }
+      - id: deploy
+        uses: actions/deploy-pages@v5.0.1
+
+  pypi:
+    needs: [version, ci]
+    if: vars.PUBLISH_TO_PYPI == 'true'
+    runs-on: ubuntu-latest
+    permissions: { id-token: write }
+    environment: pypi
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with: { name: dist, path: dist }
+      - uses: pypa/gh-action-pypi-publish@v1.14.3

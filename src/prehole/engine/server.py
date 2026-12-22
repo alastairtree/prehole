@@ -1,0 +1,388 @@
+"""One profile's listener: who may connect, what may pass, and its life from start to stop."""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import logging
+import re
+import time
+from collections import deque
+from enum import StrEnum
+
+import aiohttp
+from aiohttp import web
+
+from ..auth.base import Authenticator, NoAuth
+from ..net import new_session
+from ..paths import Home
+from ..profile import Profile
+from ..secrets import Secrets
+from ..tls import TlsError, local_context
+from . import replies
+from .body import expects_continue
+from .events import Body, Bus, Event, EventKind, Exchange, Verdict
+from .exchange import Config, Tracked
+from .forward import Forwarder
+from .headers import capture, mask_target, worth_masking
+from .listen import open_sockets, other_owner, remove_run_file, write_run_file
+from .localauth import CHALLENGE, check_headers, cross_site, has_credential, loopback_host_ok
+from .policy import BadPath, PolicyEngine
+from .stats import Stats
+from .websocket import WebsocketRelay, is_websocket, refuse_redirects
+
+_STOP_GRACE = 1.0
+_HISTORY = 1000
+_MAX_LINE = 64 * 1024
+_ABSOLUTE_FORM = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*")
+
+# aiohttp's messages about bad requests can quote headers, and would garble a terminal UI
+_quiet = logging.getLogger("prehole.aiohttp")
+_quiet.addHandler(logging.NullHandler())
+_quiet.propagate = False
+
+
+class ProxyState(StrEnum):
+    STOPPED = "stopped"
+    RUNNING = "running"
+    ERROR = "error"
+
+
+def _record(tracked: Tracked, response: web.Response) -> None:
+    """Note in the exchange a response prehole made itself."""
+    if isinstance(response.body, bytes):
+        tracked.response.feed(response.body)
+    tracked.responded(response.status, response.reason or "", response.headers)
+
+
+class ProxyServer:
+    """Serves one profile on a local port and forwards to its backend."""
+
+    def __init__(
+        self,
+        slug: str,
+        profile: Profile,
+        secrets: Secrets,
+        home: Home,
+        bus: Bus,
+        authenticator: Authenticator | None = None,
+        *,
+        advertise: bool = True,
+    ) -> None:
+        self.slug = slug
+        self._advertise = advertise  # in a run file, for other preholes to find
+        self.profile = profile
+        self.secrets = secrets
+        self.home = home
+        self.bus = bus
+        self.authenticator: Authenticator = authenticator or NoAuth()
+        self.state = ProxyState.STOPPED
+        self.error = ""
+        self.stats = Stats()
+        self.history: deque[Exchange] = deque(maxlen=_HISTORY)
+        self.active: dict[int, Exchange] = {}
+        self.started_at: float | None = None
+        self._config: Config | None = None
+        self._port = profile.listen.port
+        self._web: web.Server | None = None
+        self._listeners: list[asyncio.Server] = []
+        self._session: aiohttp.ClientSession | None = None
+        self._tasks: set[asyncio.Task] = set()
+        self._stopping = False
+
+    @property
+    def port(self) -> int:
+        return self._port
+
+    @property
+    def scheme(self) -> str:
+        return "https" if self.profile.listen.https else "http"
+
+    @property
+    def url(self) -> str:
+        return f"{self.scheme}://127.0.0.1:{self.port}"
+
+    def client_env(self) -> dict[str, str]:
+        """The variables that point a tool at this proxy."""
+        secrets = self.secrets
+        values = {
+            "url": self.url,
+            "host": "127.0.0.1",
+            "port": str(self.port),
+            "user": secrets.local_user,
+            "password": secrets.local_password,
+            "key": secrets.local_key,
+        }
+        placeholder = re.compile(r"\{(" + "|".join(values) + r")\}")
+        env = {
+            name: placeholder.sub(lambda match: values[match[1]], value)
+            for name, value in self.profile.client.env.items()
+        }
+        env["PREHOLE_URL"] = self.url
+        mode = self.profile.local_auth.mode
+        if mode == "basic":
+            env["PREHOLE_USER"] = secrets.local_user
+            env["PREHOLE_PASSWORD"] = secrets.local_password
+        elif mode == "header":
+            env["PREHOLE_KEY"] = secrets.local_key
+        return env
+
+    def _announce(self, message: str) -> None:
+        self.bus.publish(Event(EventKind.PROXY, self.slug, message=message))
+
+    def _publish(self, event: Event) -> None:
+        self.stats.observe(event)
+        self.bus.publish(event)
+
+    async def start(self) -> None:
+        """Listen. A failure leaves the proxy in ERROR with `error` set."""
+        if self.state is ProxyState.RUNNING:
+            return
+        self.error = ""
+        self._stopping = False
+        try:
+            await self._open()
+        except (OSError, TlsError, ValueError) as error:
+            await self._release()
+            self.state = ProxyState.ERROR
+            self.error = self._explain(error)
+            self._announce(f"failed to start: {self.error}")
+            return
+        except BaseException:
+            await self._release()
+            raise
+        self.state = ProxyState.RUNNING
+        self.started_at = time.time()
+        await self.authenticator.start()
+        self._announce(f"listening at {self.url}")
+
+    async def _open(self) -> None:
+        self._config = Config(self.profile, self.secrets, PolicyEngine(self.profile.policy))
+        listen = self.profile.listen
+        self._port = listen.port
+        context = local_context(listen, self.home) if listen.https else None
+        self._session = new_session(self.profile.backend)
+        self._session.trace_configs.append(refuse_redirects())
+        self._web = web.Server(
+            self._handle,
+            handler_cancellation=True,  # a client that goes away ends its backend request
+            access_log=None,
+            logger=_quiet,
+            auto_decompress=False,
+            max_line_size=_MAX_LINE,
+            max_field_size=_MAX_LINE,
+            max_headers=512,
+            lingering_time=2.0,  # how long an unread upload is swallowed after the answer
+        )
+        loop = asyncio.get_running_loop()
+        sockets = open_sockets(listen.bind_host, listen.port)
+        self._port = sockets[0].getsockname()[1]
+        try:
+            for sock in sockets:
+                self._listeners.append(await loop.create_server(self._web, sock=sock, ssl=context))
+        except BaseException:
+            for sock in sockets:
+                sock.close()
+            raise
+        if self._advertise:
+            write_run_file(self.home, self.slug, self.url)
+
+    def _explain(self, error: Exception) -> str:
+        if isinstance(error, OSError) and error.errno == errno.EADDRINUSE:
+            if pid := other_owner(self.home, self.slug, self.port):
+                return f"already running in another prehole (pid {pid})"
+            return f"port {self.port} is already in use"
+        if isinstance(error, OSError):
+            return error.strerror or type(error).__name__
+        return str(error)
+
+    async def stop(self) -> None:
+        """Stop accepting at once; running exchanges get a second, then are cut."""
+        if self._web is None:
+            self.state = ProxyState.STOPPED
+            self.error = ""
+            return
+        self._stopping = True
+        for listener in self._listeners:
+            listener.close()
+        self._web.pre_shutdown()
+        if self._tasks:
+            _, running = await asyncio.wait(set(self._tasks), timeout=_STOP_GRACE)
+            for task in running:
+                task.cancel()
+            if running:
+                await asyncio.wait(running, timeout=_STOP_GRACE * 3)
+        for connection in self._web.connections:
+            transport = connection.transport
+            connection.force_close()
+            if transport is not None and transport.get_write_buffer_size():
+                transport.abort()
+        await self.authenticator.close()
+        await self._release()
+        if self._advertise:
+            remove_run_file(self.home, self.slug)
+        self.state = ProxyState.STOPPED
+        self.error = ""
+        self.started_at = None
+        self._announce("stopped")
+
+    async def _release(self) -> None:
+        for listener in self._listeners:
+            listener.close()
+        self._listeners = []
+        self._web = None
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+
+    def reconfigure(self, profile: Profile, secrets: Secrets) -> bool:
+        """Apply what can be applied live. True: nothing was, as it takes a restart."""
+        old = self.profile
+        # an authenticator reads oauth and backend once: a new one is made by restarting
+        connect = ("verify_tls", "ca_file", "connect_timeout")
+        if (
+            profile.listen != old.listen
+            or profile.url != old.url
+            or profile.oauth != old.oauth
+            or (profile.oauth is not None and profile.backend != old.backend)
+            or any(getattr(profile.backend, n) != getattr(old.backend, n) for n in connect)
+        ):
+            return True
+        if secrets != self.secrets and (reload := getattr(self.authenticator, "reload", None)):
+            reload(secrets)
+        self.profile, self.secrets = profile, secrets
+        if self._config is not None:
+            # the profile's rules were checked when it was validated
+            self._config = Config(profile, secrets, PolicyEngine(profile.policy))
+            self._announce("reconfigured")
+        return False
+
+    async def _handle(self, request: web.BaseRequest) -> web.StreamResponse:
+        task = asyncio.current_task()
+        assert task is not None  # noqa: S101
+        self._tasks.add(task)
+        try:
+            return await self._tracked(request)
+        finally:
+            self._tasks.discard(task)
+
+    async def _tracked(self, request: web.BaseRequest) -> web.StreamResponse:
+        config = self._config
+        assert config is not None  # noqa: S101
+        secrets = worth_masking(config.known_secrets() + self.authenticator.credentials())
+        logging_ = config.profile.logging
+        limit = int(logging_.max_mb * 1024 * 1024 / 4) if logging_.bodies else 65536
+        websocket = is_websocket(request)
+        exchange = Exchange(
+            profile=self.slug,
+            method="WS" if websocket else request.method,
+            target=mask_target(request.raw_path, secrets),
+            client=request.remote or "",
+            http_version=f"{request.version.major}.{request.version.minor}",
+            request_headers=capture(request.headers, secrets, config.secret_headers()),
+            request_body=Body(limit),
+            response_body=Body(limit),
+        )
+        tracked = Tracked(exchange, self._publish, secrets, config.secret_headers())
+        self.active[exchange.id] = exchange
+        self.history.append(exchange)
+        tracked.emit(EventKind.STARTED)
+        try:
+            response = await self._route(config, request, tracked, websocket)
+            if isinstance(response, replies.OwnResponse) and exchange.status is None:
+                _record(tracked, response)
+            return response
+        except asyncio.CancelledError:
+            tracked.note("proxy stopped" if self._stopping else "client disconnected")
+            raise
+        except ConnectionError:
+            tracked.note("client disconnected")
+            raise
+        except Exception as error:
+            # only the type: the message could quote a header
+            tracked.note(f"internal error: {type(error).__name__}", Verdict.ERROR)
+            if exchange.status is not None:
+                request.protocol.force_close()
+                raise ConnectionResetError from None
+            response = replies.error(500, "internal", exchange.note)
+            _record(tracked, response)
+            return response
+        finally:
+            self.active.pop(exchange.id, None)
+            tracked.finish()
+
+    async def _route(
+        self, config: Config, request: web.BaseRequest, tracked: Tracked, websocket: bool
+    ) -> web.StreamResponse:
+        profile, auth = config.profile, config.profile.local_auth
+
+        def refuse(
+            status: int,
+            code: str,
+            message: str,
+            verdict: Verdict = Verdict.DENIED,
+            **extra: str,
+        ) -> web.Response:
+            response = replies.error(status, code, message, **extra)
+            if code == "unauthorized" and auth.mode == "basic":
+                response.headers["WWW-Authenticate"] = CHALLENGE
+            if expects_continue(request):
+                response.force_close()
+            tracked.note(message, verdict)
+            return response
+
+        if len(request.headers.getall("Host", [])) > 1:
+            return refuse(400, "bad_request", "More than one Host header")
+        if not profile.listen.external and not loopback_host_ok(request.headers):
+            return refuse(421, "misdirected", "The Host header does not name this machine")
+        if auth.mode == "none" and cross_site(request.headers, self.scheme, self.port):
+            return refuse(403, "cross_site", "A page from another site may not use this proxy")
+
+        message_auth = (
+            websocket
+            and auth.websocket_message
+            and auth.mode != "none"
+            and not has_credential(request.headers, auth)
+        )
+        if not message_auth:
+            if not check_headers(request.headers, auth, config.secrets):
+                return refuse(
+                    401, "unauthorized", "Missing or wrong local credentials", Verdict.UNAUTHORIZED
+                )
+            if auth.mode == "basic":
+                tracked.ex.user = config.secrets.local_user
+
+        # the client's idea of the authority never matters: only path and query are kept
+        target = request.raw_path
+        if request.method == "CONNECT":
+            return refuse(403, "denied_by_prehole", "CONNECT is not allowed through prehole")
+        if absolute := _ABSOLUTE_FORM.match(target):
+            target = target[absolute.end() :]
+            if not target.startswith("/"):
+                target = "/" + target
+        try:
+            target.encode("utf-8")
+            decision = config.policy.decide(
+                tracked.ex.method, target.partition("?")[0], request.headers
+            )
+        except UnicodeEncodeError:
+            return refuse(400, "bad_path", "the path is not valid UTF-8")
+        except BadPath as error:
+            return refuse(400, "bad_path", str(error))
+        if not decision.allowed:
+            return refuse(403, "denied_by_prehole", decision.reason, rule=decision.rule)
+
+        assert self._session is not None  # noqa: S101
+        arguments = (
+            self.slug,
+            config,
+            self.authenticator,
+            self._session,
+            request,
+            tracked,
+            target,
+            self.scheme,
+        )
+        if websocket:
+            return await WebsocketRelay(*arguments, message_auth=message_auth).run()
+        return await Forwarder(*arguments).run()

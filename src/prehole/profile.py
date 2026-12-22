@@ -132,6 +132,15 @@ class Policy(_Model):
     allow: list[str] = Field(default_factory=list)  # empty: everything not denied
     deny: list[str] = Field(default_factory=list)  # deny always wins
 
+    @field_validator("read_only_allow", "allow", "deny")
+    @classmethod
+    def _rules(cls, value: list[str]) -> list[str]:
+        from prehole.engine.policy import Rule  # here: policy.py imports this module
+
+        for text in value:
+            Rule.parse(text)
+        return value
+
 
 class Backend(_Model):
     """How prehole connects to and treats the backend."""
@@ -161,7 +170,7 @@ class Client(_Model):
 
 class Profile(_Model):
     schema_version: int = Field(default=SCHEMA_VERSION, alias="schema")
-    name: str
+    name: str = ""  # friendly; the host name when left out
     url: str  # the backend, with an optional base path: requests to /x go to <url>/x
     enabled: bool = True
     recipe: str = ""  # the recipe it was made from, for hints in the UI

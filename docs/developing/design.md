@@ -86,7 +86,7 @@ The supervisor polls the modification times of profiles and secrets once a secon
 - Consecutive slashes are matched as one, trailing slashes are kept and a rule matches with or
   without one. `;parameters` are ignored in matching.
 - Rules: `"[METHOD[,METHOD]] pattern"`. No method means every method. `*` matches within a
-  segment, `**` across segments, `?` one character. `/x/**` also matches `/x`. A pattern that
+  segment, `**` across segments, `?` one character. A rule for `GET` covers `HEAD`. `/x/**` also matches `/x`. A pattern that
   starts with `re:` is a regular expression for the whole path. Matching is case sensitive for
   paths; **deny** rules are matched case insensitively, as some backends ignore case. The path is
   the one the client uses (without the backend's base path).
