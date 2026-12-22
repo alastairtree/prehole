@@ -1,0 +1,61 @@
+site_name: prehole
+site_description: Local API proxies that handle the hard auth, show you every call, and keep tools on a short leash.
+site_url: https://alastairtree.github.io/prehole/
+repo_url: https://github.com/alastairtree/prehole
+repo_name: alastairtree/prehole
+edit_uri: edit/main/docs/
+strict: true
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  font: { text: Inter, code: JetBrains Mono }
+  palette:
+    - { scheme: slate, primary: custom, accent: custom }
+  features:
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - navigation.instant
+    - search.suggest
+    - search.highlight
+    - toc.follow
+  icon: { repo: fontawesome/brands/github }
+
+extra_css: [assets/prehole.css]
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc: { permalink: true }
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.inlinehilite
+  - pymdownx.highlight: { anchor_linenums: true }
+  - pymdownx.tabbed: { alternate_style: true }
+  - pymdownx.keys
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+
+plugins: [search]
+
+nav:
+  - Home: index.md
+  - Quick start: quick-start.md
+  - Guides:
+      - Prefect behind single sign-on: guides/prefect.md
+      - AI agents: guides/ai-agents.md
+  - Reference:
+      - Configuration: reference/configuration.md
+      - Rules: reference/rules.md
+  - Developing:
+      - Design: developing/design.md
+      - Terminal UI design: developing/tui.md

@@ -1,0 +1,75 @@
+[project]
+name = "prehole"
+version = "0.1.0"
+description = "Local API proxies that handle the hard auth, show you every call, and keep tools on a short leash."
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "Alastair Crabtree" }]
+requires-python = ">=3.11"
+keywords = ["proxy", "oauth", "oidc", "api", "tui", "ai-agents", "reverse-proxy"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Internet :: Proxy Servers",
+]
+dependencies = [
+    "aiohttp>=3.12",
+    "cryptography>=45",
+    "filelock>=3.18",
+    "pydantic>=2.11",
+    "rich>=14",
+    "textual>=8.0",
+    "tomlkit>=0.13",
+    "truststore>=0.10",
+    "typer>=0.20",
+]
+
+[project.scripts]
+prehole = "prehole.cli:main"
+
+[project.urls]
+Documentation = "https://alastairtree.github.io/prehole/"
+Repository = "https://github.com/alastairtree/prehole"
+Changelog = "https://github.com/alastairtree/prehole/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.4",
+    "pytest-asyncio>=1.0",
+    "pytest-cov>=6",
+    "pytest-xdist>=3.6",
+    "ruff>=0.14",
+    "ty>=1.0",
+]
+docs = ["mkdocs-material>=9.6"]
+
+[build-system]
+requires = ["uv_build>=0.9,<1"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "S", "RUF", "PTH", "C4", "PIE", "RET"]
+ignore = ["S104", "RUF001", "RUF002", "RUF003", "RUF012", "ASYNC109", "ASYNC240"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "ASYNC"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]
+
+[tool.ty.environment]
+python-version = "3.11"

@@ -1,0 +1,91 @@
+# Terminal UI design
+
+One idea, used everywhere: **a request is something that falls down a hole**. You stand at the
+surface and see the holes. You dig into one to see its traffic, then into one request, then its
+bytes. Each screen shows less than it knows, and one key goes deeper.
+
+## Look
+
+- Colours only from `prehole.style`. Amber is the accent (focus, the rim, keys). Teal is reading and
+  good news, violet is writing, rose is refused or broken, gold is "look at this soon", muted is
+  everything secondary. Never colour alone: a glyph or a word says the same.
+- Background `BG` everywhere, `PANEL` for raised things, borders `RIM`, focused border `AMBER`,
+  always `round`. One blank column inside a border. No other border styles.
+- Words are lower case, short and calm: `open`, `shut`, `signed in`, `read-only`. Titles are the
+  friendly name. No exclamation marks.
+- Motion: the hole, the lanes, a sparkline. Nothing else moves. `m` stops all of it, as do
+  `PREHOLE_MOTION=0` and `NO_COLOR`-style terminals (`TEXTUAL_ANIMATIONS=none`). Idle motion is
+  slow; no traffic, no work beyond the hole's own timer.
+- The top line of every screen is the same `DepthBar`:
+  `◉ prehole   surface ▸ Prefect ▸ #1042                         3 open · 1 shut   ▽ 2 deep`
+  and the bottom line the same `KeyBar`: at most seven keys for what is focused, amber key + muted
+  word, `? more` last. Everything else is in `?` and the command palette (`ctrl+p`).
+
+## Screens
+
+**Surface** (home). Left (32 columns, hidden under 100 columns wide): the `Hole`, every request
+of every proxy drops in, method coloured; under it today's totals and one quiet line (a tip, or
+one of a few dry jokes). Right: a scrolling list of `ProxyCard`s, 4 lines plus border:
+
+```text
+╭ ◉ Prefect ─────────────────────────────────────────────────── ⊘ read-only ─╮
+│ 127.0.0.1:7735 ╌╌╌╌•●╌╌╌╌╌╌╌╌╌(◉)╌╌╌╌╌╌╌●•╌╌╌╌ platform.example.org/pipelines │
+│ ▁▁▂▃▁▁▅▇▃▁▁▂▁  GET 128  POST 42  DELETE 1  ⊘ 2 refused               34 ms │
+│ ● signed in as ada · renews in 4m                                             │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+A shut proxy is dimmed to two lines. A proxy that needs a person (sign-in, port in use, broken
+file) says what to do and which key does it. Read-only is a filled violet-free badge in teal, and
+the whole card border title carries `⊘`. Writes allowed is not badged.
+
+Keys: `enter` dig in, `space` open/shut, `n` new, `l` sign in, `c` connect (copy env), `r`
+read-only on/off, `d` duplicate, `e` edit settings, `s` share, `delete` fill in (remove, asks).
+
+**First start** (no profiles): the big hole fades in, one sentence of what prehole is for, and
+`enter` starts the wizard. No empty tables, ever.
+
+**Wizard** (new proxy): one question per step, the hole on the left getting deeper each step.
+1 what is it (recipes as a list with a one-line blurb; typing a URL works right here), 2 address
+(probed live while you wait: "Found single sign-on: Keycloak, realm platform", a self-signed
+certificate is offered as a toggle, off by default), 3 credentials if it needs any (password
+field), 4 leash: *let everything through* / *read-only* / *I'll write rules*, 5 done: name, port,
+and `enter` opens it. Sensible defaults everywhere, so `enter` all the way through works.
+
+**Dig** (one proxy): its card's lane stays on top. Tabs `1`-`5`:
+- *Traffic*: live table (time, method, path, status, ms, size, note), newest at the bottom, follows
+  until you move up; `f` follows again. `/` filters with plain words: `post 5xx refused flow_runs`.
+  `h` picks another day from the logs. Header line: per-method counts, statuses, p50/p95.
+- *Connect*: the env lines and a ready `prehole exec`, `c` copies; how to change the credentials
+  (`g` new ones).
+- *Sign-in* (OAuth) or *Credentials* (headers): who, since when, a bar of the token's remaining
+  life, when the session must end, `l` sign in, `u` refresh now, `o` sign out.
+- *Rules*: read-only switch, allow and deny lists to edit, and a "try it" line: type
+  `DELETE /api/x`, see the verdict and the rule while typing.
+- *Settings*: everything else, grouped, plain-language labels, each with one line of help. Saved
+  and applied as you leave a field; errors in place.
+
+**Request** (one exchange): request and response side by side (stacked when narrow): headers,
+body pretty printed and highlighted (JSON), timing. Keys: `y` copy as curl (through the proxy,
+credentials as variables), `a` allow calls like this, `x` refuse calls like this (both show the
+rule they are about to add), `p` again: send it again (asks first unless it is a read), `b` bytes.
+
+**Bytes**: hex view of the body. The bottom. "Bedrock. It's just bytes from here."
+
+**Sign-in dialog**: opens the browser, shows the address (`c` copies) and a field to paste the
+callback address when the browser is on another machine. Closes itself when done.
+
+**Field notes** (`F`, or `ctrl+p`): twelve small finds, one per feature worth knowing, shown as
+`· · ·` and a hint until you have done it, then a little fossil glyph, its name and what it is for.
+A find shows one quiet toast. Kept in `~/.prehole/finds.json`. It is the tour, for people who skip
+tours.
+
+## Rules for code
+
+- The UI never touches sockets or files itself: `Supervisor`, `Store`, `logs.reader`, `LoginFlow`.
+- `tui/app.py` owns the supervisor and forwards bus events to the active screen, coalesced to at
+  most 15 refreshes a second. A flood of requests must not make the UI lag or the proxies slow:
+  300 requests a second is the test.
+- Works at 80×24, looks its best at 120×36. No layout overflow at either.
+- Every action is an `action_*` with a binding and a command palette entry.
+- Tests drive the real app with `run_test()` against a real supervisor and backend.
